@@ -1,0 +1,30 @@
+# Created using wingetcreate v1.12.0
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.12.0.schema.json
+
+PackageIdentifier: artyfex.FeatherMD
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Emiliano M. Silva
+PublisherUrl: https://github.com/emilianomsilva
+PublisherSupportUrl: https://github.com/emilianomsilva/feather-md/issues
+PackageName: FeatherMD
+PackageUrl: https://github.com/emilianomsilva/feather-md
+License: AGPL-3.0-or Later
+LicenseUrl: https://github.com/emilianomsilva/feather-md/blob/main/LICENSE
+ShortDescription: Lightweight Markdown editor with live preview, KaTeX math rendering, and Mermaid diagrams.
+Description: >-
+  FeatherMD is a lightweight, cross-platform Markdown editor built with Tauri.
+  It features a syntax-aware source editor with split-pane live preview,
+  KaTeX math rendering (inline and display mode), Mermaid diagram support,
+  syntax highlighting for 50+ languages, find-in-document search, autosave,
+  and print/PDF export with customizable themes and page settings.
+Tags:
+  - markdown
+  - editor
+  - preview
+  - katex
+  - mermaid
+  - markdown-editor
+  - markdown-viewer
+ManifestType: defaultLocale
+ManifestVersion: 1.12.0
