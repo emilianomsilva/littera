@@ -3,7 +3,6 @@ use serde::Serialize;
 #[derive(Debug, Serialize)]
 pub struct FixEntry {
     pub description: String,
-    pub line: usize,
     pub original_text: String,
     pub fixed_text: String,
 }
@@ -56,7 +55,6 @@ pub fn fix_mermaid_diagram(code: &str) -> MermaidFixResult {
                             "Normalized arrow typo: {} → {}",
                             pattern, replacement
                         ),
-                        line: 0,
                         original_text: before,
                         fixed_text: cleaned.clone(),
                     });
@@ -74,7 +72,6 @@ pub fn fix_mermaid_diagram(code: &str) -> MermaidFixResult {
                 if cleaned != before {
                     fixes.push(FixEntry {
                         description: "Fixed single-dash arrow: -> → -->".to_string(),
-                        line: 0,
                         original_text: before,
                         fixed_text: cleaned.clone(),
                     });
@@ -92,7 +89,6 @@ pub fn fix_mermaid_diagram(code: &str) -> MermaidFixResult {
                 if cleaned != before {
                     fixes.push(FixEntry {
                         description: "Fixed single-equals thick arrow: => → ==>".to_string(),
-                        line: 0,
                         original_text: before,
                         fixed_text: cleaned.clone(),
                     });
@@ -114,7 +110,6 @@ pub fn fix_mermaid_diagram(code: &str) -> MermaidFixResult {
             if cleaned != before {
                 fixes.push(FixEntry {
                     description: "Normalized direction casing".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: cleaned.clone(),
                 });
@@ -135,7 +130,6 @@ pub fn fix_mermaid_diagram(code: &str) -> MermaidFixResult {
             if cleaned != before {
                 fixes.push(FixEntry {
                     description: "Auto-quoted subgraph title".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: cleaned.clone(),
                 });
@@ -155,7 +149,6 @@ pub fn fix_mermaid_diagram(code: &str) -> MermaidFixResult {
         if cleaned != before {
             fixes.push(FixEntry {
                 description: "Auto-quoted edge annotation".to_string(),
-                line: 0,
                 original_text: before,
                 fixed_text: cleaned.clone(),
             });
@@ -189,7 +182,6 @@ pub fn fix_mermaid_diagram(code: &str) -> MermaidFixResult {
                 if cleaned != before {
                     fixes.push(FixEntry {
                         description: format!("Auto-quoted node label in {}...{}", open, close),
-                        line: 0,
                         original_text: before,
                         fixed_text: cleaned.clone(),
                     });
@@ -207,7 +199,6 @@ pub fn fix_mermaid_diagram(code: &str) -> MermaidFixResult {
             if cleaned != before {
                 fixes.push(FixEntry {
                     description: "Fixed comment syntax: // or # → %%".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: cleaned.clone(),
                 });
@@ -224,7 +215,6 @@ pub fn fix_mermaid_diagram(code: &str) -> MermaidFixResult {
             if cleaned != before {
                 fixes.push(FixEntry {
                     description: "Fixed style/classDef missing commas".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: cleaned.clone(),
                 });
@@ -241,7 +231,6 @@ pub fn fix_mermaid_diagram(code: &str) -> MermaidFixResult {
             if cleaned != before {
                 fixes.push(FixEntry {
                     description: "Fixed 'end' as node ID → 'End'".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: cleaned.clone(),
                 });
@@ -258,7 +247,6 @@ pub fn fix_mermaid_diagram(code: &str) -> MermaidFixResult {
             if cleaned != before {
                 fixes.push(FixEntry {
                     description: "Fixed diagram type: flow chart → flowchart".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: cleaned.clone(),
                 });
@@ -277,7 +265,6 @@ pub fn fix_mermaid_diagram(code: &str) -> MermaidFixResult {
             if cleaned != before {
                 fixes.push(FixEntry {
                     description: "Prepended missing diagram type: graph TD".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: cleaned.clone(),
                 });
@@ -377,7 +364,6 @@ fn fix_sequence_diagram(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Fixed note syntax in sequenceDiagram".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -403,7 +389,6 @@ fn fix_sequence_diagram(code: &mut String, fixes: &mut Vec<FixEntry>) {
                 fixes.push(FixEntry {
                     description: "Fixed note missing 'of': note right A → note right of A"
                         .to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -424,7 +409,6 @@ fn fix_sequence_diagram(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Normalized activate/deactivate case".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -442,7 +426,6 @@ fn fix_sequence_diagram(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Fixed missing colon in sequence message".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -459,7 +442,6 @@ fn fix_sequence_diagram(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Fixed single-dash sequence arrow: -> → ->>".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -485,7 +467,6 @@ fn fix_class_diagram(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Normalized class relationship spacing".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -502,7 +483,6 @@ fn fix_class_diagram(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Fixed generic type syntax: <int> → ~int~".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -525,7 +505,6 @@ fn fix_state_diagram(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Fixed state transition syntax".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -542,7 +521,6 @@ fn fix_state_diagram(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Fixed single-dash state transition: -> → -->".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -563,7 +541,6 @@ fn fix_gantt(code: &mut String, fixes: &mut Vec<FixEntry>) {
                 if *code != before {
                     fixes.push(FixEntry {
                         description: "Normalized gantt dateFormat".to_string(),
-                        line: 0,
                         original_text: before,
                         fixed_text: code.clone(),
                     });
@@ -581,7 +558,6 @@ fn fix_gantt(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Fixed gantt task missing colon".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -598,7 +574,6 @@ fn fix_gantt(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Fixed gantt task missing commas".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -621,7 +596,6 @@ fn fix_er_diagram(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Normalized erDiagram entity syntax".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -642,7 +616,6 @@ fn fix_er_diagram(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Quoted erDiagram entity name with spaces".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -666,7 +639,6 @@ fn fix_er_diagram(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Normalized erDiagram relationship spacing".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -694,7 +666,6 @@ fn fix_git_graph(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Fixed gitGraph missing colon after orientation".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -715,7 +686,6 @@ fn fix_git_graph(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Normalized gitGraph branch syntax".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -732,7 +702,6 @@ fn fix_git_graph(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Quoted gitGraph branch name with spaces".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -753,7 +722,6 @@ fn fix_git_graph(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Normalized gitGraph checkout syntax".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -776,7 +744,6 @@ fn fix_pie(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Normalized pie data format".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -793,7 +760,6 @@ fn fix_pie(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Quoted unquoted pie label".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -812,7 +778,6 @@ fn fix_timeline(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Fixed timeline separator: - → :".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });
@@ -831,7 +796,6 @@ fn fix_mindmap(code: &mut String, fixes: &mut Vec<FixEntry>) {
             if *code != before {
                 fixes.push(FixEntry {
                     description: "Fixed mindmap root node shape".to_string(),
-                    line: 0,
                     original_text: before,
                     fixed_text: code.clone(),
                 });

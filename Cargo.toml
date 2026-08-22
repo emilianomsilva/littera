@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["src-tauri"]
+
+[profile.release]
+strip = true
+lto = true
+opt-level = "z"
+codegen-units = 1
+panic = "abort"

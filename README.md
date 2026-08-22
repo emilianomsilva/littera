@@ -50,7 +50,7 @@ and verification details.
 ### Linux
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/emilianomsilva/feather-md/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/emilianomsilva/feather-md/main/scripts/feather-md | sudo bash
 ```
 
 Or download the latest `.deb`, `.rpm`, or `.AppImage` from [GitHub Releases](https://github.com/emilianomsilva/feather-md/releases).
@@ -77,21 +77,24 @@ Download the latest `.dmg` installer from [GitHub Releases](https://github.com/e
 
 ## Build from source
 
+Clone and install directly on your machine with the universal script:
+
 ```bash
 git clone https://github.com/emilianomsilva/feather-md.git
 cd feather-md
-npm install          # Frontend dependencies
-npx tauri build      # Build + bundle
+scripts/feather-md --local
 ```
 
-Artifacts are written to `src-tauri/target/release/bundle/`.
+On Linux this installs to `~/.local/bin/feathermd` plus a launcher and icons under `~/.local/share/` — no packaging step and no root required. Distribution packages (`.deb`, `.rpm`, `.AppImage`, `.msi`, `.dmg`) are produced by CI exclusively for [GitHub Releases](https://github.com/emilianomsilva/feather-md/releases).
+
+To build without installing, use `scripts/feather-md --build-only`; the binary lands at `target/release/feathermd`. Other useful flags: `--uninstall`, `--clean`, `--purge-data`, `--rebuild`.
 
 ## Development
 
 Requires **Node.js 22+** (the test stack — jsdom/undici — does not support older versions).
 
 ```bash
-npm run tauri dev    # Hot-reload dev server
+npx tauri dev        # Hot-reload dev server
 npm run check        # Type-check (svelte-check + tsc)
 npm test             # Frontend unit tests
 ```

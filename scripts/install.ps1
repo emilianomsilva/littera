@@ -2,7 +2,7 @@
 #
 # Designed to work both as a local script AND piped from irm:
 #
-#   irm https://raw.githubusercontent.com/emilianomsilva/feather-md/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/emilianomsilva/feather-md/main/scripts/install.ps1 | iex
 #
 # What it does:
 #   Downloads the latest pre-built .msi from GitHub Releases and installs it
@@ -17,8 +17,8 @@
 #   - Administrator privileges for the msiexec install
 #
 # Examples:
-#   irm https://raw.githubusercontent.com/emilianomsilva/feather-md/main/install.ps1 | iex
-#   irm https://raw.githubusercontent.com/emilianomsilva/feather-md/main/install.ps1 | iex -Args "-PurgeData"
+#   irm https://raw.githubusercontent.com/emilianomsilva/feather-md/main/scripts/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/emilianomsilva/feather-md/main/scripts/install.ps1 | iex -Args "-PurgeData"
 
 param(
     [switch]$PurgeData,

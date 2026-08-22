@@ -22,7 +22,7 @@ FeatherMD is a fast, lightweight desktop Markdown editor with live preview, KaTe
 3. **Verification Gates**:
    - `npm run check` (Svelte typecheck + TypeScript)
    - `npm test` (Vitest unit test suite)
-   - `cargo test --manifest-path src-tauri/Cargo.toml` (Rust unit tests)
+   - `cargo test` (Rust unit tests, run from the repo root workspace)
    - `npm run build` (Vite frontend production bundle)
 4. **Clean Git & Releases**:
    - Semantic versioning applies starting from `0.1.0`.

@@ -13,7 +13,7 @@ node_modules
 # Build output
 dist
 dist-ssr
-src-tauri/target/
+/target/
 src-tauri/gen/
 release-packages/
 
@@ -41,4 +41,3 @@ release-packages/
 
 # OpenCode
 .codegraph/
-install_local.sh

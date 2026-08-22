@@ -14,7 +14,6 @@ export function initializeMermaid(isDark: boolean) {
 
 interface MermaidFixEntry {
   description: string;
-  line: number;
   original_text: string;
   fixed_text: string;
 }

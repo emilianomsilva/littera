@@ -1,7 +1,7 @@
 {
   "name": "feather-md",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "author": "Emiliano M. Silva <artyfex@gmail.com>",
   "license": "AGPL-3.0-or-later",
@@ -11,16 +11,14 @@
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.app.json && tsc -p tsconfig.node.json",
     "test": "vitest run",
-    "clean": "rm -rf dist node_modules package-lock.json && cargo clean --manifest-path src-tauri/Cargo.toml"
+    "clean": "rm -rf dist node_modules package-lock.json && cargo clean"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.1.2",
     "@tauri-apps/cli": "^2.11.4",
     "@tsconfig/svelte": "^5.0.8",
     "@types/katex": "^0.16.8",
-    "@types/marked": "^5.0.2",
     "@types/node": "^24.13.2",
-    "esbuild": "^0.28.1",
     "jsdom": "^30.0.1",
     "svelte": "^5.56.4",
     "svelte-check": "^4.7.1",

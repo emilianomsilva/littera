@@ -2,13 +2,13 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.12.0.schema.json
 #
 # Before submitting to the winget-pkgs repository:
-#   1. Publish the v0.1.0 GitHub release (this URL must resolve).
+#   1. Publish the v0.1.1 GitHub release (this URL must resolve).
 #   2. Download the MSI and replace InstallerSha256 below with its SHA-256
-#      hash (e.g. via `certutil -hashfile FeatherMD_0.1.0_x64_en-US.msi SHA256`).
+#      hash (e.g. via `certutil -hashfile FeatherMD_0.1.1_x64_en-US.msi SHA256`).
 #   3. Submit the three manifests as a new package: artyfex.FeatherMD.
 
 PackageIdentifier: artyfex.FeatherMD
-PackageVersion: 0.1.0
+PackageVersion: 0.1.1
 MinimumOSVersion: 10.0.17763.0
 InstallerType: msi
 Scope: user
@@ -23,7 +23,7 @@ InstallerSwitches:
 UpgradeBehavior: install
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/emilianomsilva/feather-md/releases/download/v0.1.0/FeatherMD_0.1.0_x64_en-US.msi
+    InstallerUrl: https://github.com/emilianomsilva/feather-md/releases/download/v0.1.1/FeatherMD_0.1.1_x64_en-US.msi
     InstallerSha256: PENDING
 ManifestType: installer
 ManifestVersion: 1.12.0

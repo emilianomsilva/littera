@@ -1,0 +1,680 @@
+#!/usr/bin/env bash
+#
+# feather-md — FeatherMD universal installer, builder & maintenance tool
+#
+# Works as a local checkout tool AND piped from curl:
+#
+#   curl -fsSL https://raw.githubusercontent.com/emilianomsilva/feather-md/main/scripts/feather-md | bash
+#
+# What it does:
+#
+#   Local machine (run inside a checkout):
+#     Builds FeatherMD from source and installs it DIRECTLY on this machine.
+#     No .deb/.rpm/.msi packaging happens locally — packages are only built
+#     by CI for GitHub Releases.
+#
+#       Linux    binary   -> ~/.local/bin/feathermd
+#                icons    -> ~/.local/share/icons/hicolor/<size>/apps/feathermd.png
+#                launcher -> ~/.local/share/applications/feathermd.desktop
+#
+#       macOS    app      -> /Applications/FeatherMD.app
+#       Windows  msi      -> installed via msiexec (Start menu entry)
+#
+#   Remote (piped from curl, or --install):
+#     Downloads the latest pre-built artifact from GitHub Releases and
+#     installs it (.deb / .rpm / .AppImage on Linux, .msi on Windows,
+#     .dmg/.app on macOS).
+#
+# Flags:
+#   -l, --local      Build from source and install directly on this machine
+#   -i, --install    Download & install the latest GitHub release
+#   -b, --build-only Build only, skip installation
+#   -u, --uninstall  Remove installed FeatherMD
+#   -c, --clean      Delete build data (target/, dist/, node_modules/)
+#   -r, --rebuild    Clean, then build & install locally
+#   -p, --purge-data Wipe user data (preferences + saved session)
+#   -h, --help       Show this help and exit
+#
+# Requirements:
+#   - Remote mode: curl (+ root via sudo for deb/rpm/msi installs)
+#   - Local mode:  Node.js + npm + Rust/Cargo
+
+set -euo pipefail
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Configuration — update these lines if you fork the repo.
+# ─────────────────────────────────────────────────────────────────────────────
+GITHUB_OWNER="emilianomsilva"
+GITHUB_REPO="feather-md"
+APP_IDENTIFIER="com.feathermd.app"    # user-data dir for --purge-data
+RELEASE_BASE="https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest/download"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Helpers
+# ─────────────────────────────────────────────────────────────────────────────
+print_help() {
+  sed -n '2,/^set -euo pipefail$/p' "$0" | sed 's/^# \{0,1\}//' | sed '/^set -euo pipefail$/d'
+  exit 0
+}
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+info() { echo "==> $*"; }
+sub() { echo "    $*"; }
+
+# Project root when running from a checkout (this file lives in scripts/).
+# When piped from curl ($0 is "bash") this stays empty and remote mode applies.
+PROJECT_DIR=""
+if [ -f "${BASH_SOURCE[0]:-$0}" ]; then
+  _script_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+  _candidate="$(dirname "$_script_dir")"
+  if [ -d "$_candidate/src-tauri" ] && [ -f "$_candidate/package.json" ]; then
+    PROJECT_DIR="$_candidate"
+  fi
+fi
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Option parsing (--help works everywhere, no checkout required)
+# ─────────────────────────────────────────────────────────────────────────────
+MODE=""                # "" (auto) | release | local | build-only | uninstall | clean
+PURGE_DATA=false
+CLEAN_FIRST=false
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -l|--local)      MODE="local" ;;
+    -i|--install)    MODE="release" ;;
+    -b|--build-only) MODE="build-only" ;;
+    -u|--uninstall)  MODE="uninstall" ;;
+    -c|--clean)      MODE="clean" ;;
+    -r|--rebuild)    MODE="local"; CLEAN_FIRST=true ;;
+    -p|--purge-data) PURGE_DATA=true ;;
+    -h|--help)       print_help ;;
+    *)               die "Unknown option: $1 (try --help)" ;;
+  esac
+  shift
+done
+
+# Standalone --purge-data: wipe user data and exit.
+if [ -z "$MODE" ] && [ "$PURGE_DATA" = true ]; then
+  purge_requested_only=true
+else
+  purge_requested_only=false
+fi
+
+# ─────────────────────────────────────────────────────────────────────────────
+# OS / arch detection
+# ─────────────────────────────────────────────────────────────────────────────
+OS_KERNEL="$(uname -s)"
+ARCH="$(uname -m)"
+
+case "$OS_KERNEL" in
+  Linux)
+    OS="linux"
+    case "$ARCH" in
+      x86_64)          PKG_ARCH="amd64" ;;
+      aarch64|arm64)   PKG_ARCH="arm64" ;;
+      *) die "Unsupported Linux arch: $ARCH" ;;
+    esac
+    ;;
+  Darwin)
+    OS="macos"
+    case "$ARCH" in
+      x86_64)          PKG_ARCH="x64" ;;
+      arm64|aarch64)   PKG_ARCH="aarch64" ;;
+      *) die "Unsupported macOS arch: $ARCH" ;;
+    esac
+    ;;
+  MINGW*|MSYS*|CYGWIN*)
+    OS="windows"
+    case "$ARCH" in
+      x86_64)          PKG_ARCH="x64" ;;
+      *) die "Unsupported Windows arch: $ARCH" ;;
+    esac
+    sub "NOTE: For regular Windows (PowerShell), use scripts/install.ps1 or:"
+    sub "  winget install artyfex.FeatherMD"
+    echo ""
+    ;;
+  *) die "Unsupported OS: $OS_KERNEL (FeatherMD supports Linux, macOS, and Windows)" ;;
+esac
+
+# Per-command privilege prefix (only used where strictly needed).
+if [ "$(id -u)" = "0" ]; then
+  SUDO=""
+elif command -v sudo >/dev/null 2>&1; then
+  SUDO="sudo"
+else
+  SUDO=""
+fi
+
+info "FeatherMD"
+sub "OS:   $OS"
+sub "Arch: $ARCH"
+echo ""
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Shared actions
+# ─────────────────────────────────────────────────────────────────────────────
+stop_running_instance() {
+  if pgrep -x feathermd >/dev/null 2>&1; then
+    info "Stopping running FeatherMD instance..."
+    pkill -x feathermd || true
+    sleep 1
+    pkill -9 -x feathermd 2>/dev/null || true
+    sub "Done."
+    echo ""
+  fi
+}
+
+purge_user_data() {
+  info "Purging user data (--purge-data)..."
+  case "$OS" in
+    linux)
+      while IFS=: read -r _u _p uid _g _gecos home _shell; do
+        [ -z "$home" ] && continue
+        [ "$uid" -lt 1000 ] && continue
+        [ ! -d "$home" ] && continue
+        dir="$home/.local/share/${APP_IDENTIFIER}"
+        if [ -d "$dir" ]; then
+          rm -rf "$dir"
+          sub "Removed: $dir"
+        fi
+      done < <(getent passwd 2>/dev/null || cat /etc/passwd)
+      # Stale single-instance lockfile + args file
+      for rt in "${XDG_RUNTIME_DIR:-}" "/run/user/$(id -u)" "/tmp"; do
+        [ -z "$rt" ] && continue
+        [ -d "$rt" ] || continue
+        rm -f "$rt"/feathermd-*.lock "$rt"/feathermd-*.args 2>/dev/null || true
+      done
+      ;;
+    macos)
+      dir="$HOME/Library/Application Support/${APP_IDENTIFIER}"
+      if [ -d "$dir" ]; then rm -rf "$dir"; sub "Removed: $dir"; fi
+      ;;
+    windows)
+      dir="${APPDATA:-$HOME/AppData/Roaming}/${APP_IDENTIFIER}"
+      if [ -d "$dir" ]; then rm -rf "$dir"; sub "Removed: $dir"; fi
+      ;;
+  esac
+  sub "Done."
+  echo ""
+}
+
+require_project() {
+  [ -n "$PROJECT_DIR" ] || die "This action requires a FeatherMD checkout (script must live in <repo>/scripts/)."
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Local build & DIRECT install (no packaging — bundles are release-only)
+# ─────────────────────────────────────────────────────────────────────────────
+check_build_requirements() {
+  info "Checking build prerequisites..."
+  command -v node  >/dev/null 2>&1 || die "Node.js not found. Install Node.js (v20+) and retry."
+  command -v npm   >/dev/null 2>&1 || die "npm not found. Install npm and retry."
+  command -v cargo >/dev/null 2>&1 || die "Rust/Cargo not found. Install Rust (https://rustup.rs) and retry."
+  sub "Node.js: $(node -v)"
+  sub "Cargo:   $(cargo --version)"
+  echo ""
+}
+
+run_local_build() {
+  require_project
+  check_build_requirements
+  cd "$PROJECT_DIR"
+
+  if [ ! -d node_modules ]; then
+    info "Installing npm dependencies..."
+    if [ -f package-lock.json ]; then npm ci; else npm install; fi
+  fi
+
+  info "Building FeatherMD from source..."
+  case "$OS" in
+    linux)   npx tauri build --no-bundle ;;
+    macos)   npx tauri build -b app ;;
+    windows) npx tauri build -b msi ;;
+  esac
+  sub "Build complete."
+  echo ""
+}
+
+refresh_user_caches_linux() {
+  command -v update-desktop-database >/dev/null 2>&1 \
+    && update-desktop-database -q "$HOME/.local/share/applications" 2>/dev/null || true
+  command -v gtk-update-icon-cache >/dev/null 2>&1 \
+    && gtk-update-icon-cache -qf "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+}
+
+direct_install_linux() {
+  local bin_dir="$HOME/.local/bin"
+  local share_dir="$HOME/.local/share"
+  local icons_root="$share_dir/icons/hicolor"
+  mkdir -p "$bin_dir" "$share_dir/applications" \
+           "$icons_root/32x32/apps" "$icons_root/64x64/apps" \
+           "$icons_root/128x128/apps" "$icons_root/256x256/apps"
+
+  info "Installing binary to $bin_dir/feathermd"
+  install -m 0755 "$PROJECT_DIR/target/release/feathermd" "$bin_dir/feathermd"
+
+  info "Installing icons..."
+  install -m 0644 "$PROJECT_DIR/src-tauri/icons/32x32.png"      "$icons_root/32x32/apps/feathermd.png"
+  install -m 0644 "$PROJECT_DIR/src-tauri/icons/64x64.png"      "$icons_root/64x64/apps/feathermd.png"
+  install -m 0644 "$PROJECT_DIR/src-tauri/icons/128x128.png"    "$icons_root/128x128/apps/feathermd.png"
+  install -m 0644 "$PROJECT_DIR/src-tauri/icons/128x128@2x.png" "$icons_root/256x256/apps/feathermd.png"
+
+  info "Installing launcher to $share_dir/applications/feathermd.desktop"
+  cat > "$share_dir/applications/feathermd.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=FeatherMD
+GenericName=Markdown Editor
+Comment=A lightweight Markdown editor with live preview, KaTeX math and Mermaid diagrams
+Exec=$bin_dir/feathermd %U
+TryExec=$bin_dir/feathermd
+StartupWMClass=FeatherMD
+Icon=feathermd
+Terminal=false
+Categories=Office;TextEditor;Utility;
+MimeType=text/markdown;text/plain;
+EOF
+
+  refresh_user_caches_linux
+
+  if [ -x /usr/bin/feathermd ]; then
+    sub "NOTE: an older system-wide install exists at /usr/bin/feathermd."
+    sub "      \$HOME/.local/bin takes precedence on most distros; remove the old"
+    sub "      copy with: $SUDO rm -f /usr/bin/feathermd"
+  fi
+}
+
+direct_install_macos() {
+  local app_path
+  app_path="$(find "$PROJECT_DIR/target/release/bundle/macos" -maxdepth 1 -name '*.app' 2>/dev/null | head -n1 || true)"
+  [ -n "$app_path" ] || die "Build succeeded but no .app bundle was produced"
+
+  info "Installing to /Applications/FeatherMD.app"
+  $SUDO rm -rf "/Applications/FeatherMD.app" 2>/dev/null || true
+  $SUDO cp -R "$app_path" /Applications/
+  sub "Installed to /Applications/FeatherMD.app"
+}
+
+direct_install_windows() {
+  local msi_path
+  msi_path="$(find "$PROJECT_DIR/target/release/bundle/msi" -maxdepth 1 -name '*.msi' 2>/dev/null | head -n1 || true)"
+  [ -n "$msi_path" ] || die "Build succeeded but no .msi package was produced"
+
+  info "Installing via msiexec..."
+  msiexec /i "$(cygpath -w "$msi_path" 2>/dev/null || echo "$msi_path")" /qn /norestart
+  sub "Find FeatherMD in the Start menu."
+}
+
+direct_install_bundle() {
+  case "$OS" in
+    linux)   direct_install_linux   ;;
+    macos)   direct_install_macos   ;;
+    windows) direct_install_windows ;;
+  esac
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Uninstall (covers BOTH direct installs and packaged installs)
+# ─────────────────────────────────────────────────────────────────────────────
+system_pkg_installed() {
+  case "$OS" in
+    linux)
+      if command -v dpkg >/dev/null 2>&1; then
+        dpkg -s feather-md >/dev/null 2>&1 || dpkg -s feathermd >/dev/null 2>&1
+      elif command -v rpm >/dev/null 2>&1; then
+        rpm -q feather-md >/dev/null 2>&1 || rpm -q feathermd >/dev/null 2>&1
+      else
+        return 1
+      fi
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+remove_system_pkg_linux() {
+  if command -v dpkg >/dev/null 2>&1; then
+    $SUDO dpkg -r feather-md 2>/dev/null || $SUDO dpkg -r feathermd 2>/dev/null || true
+    $SUDO rm -f /usr/bin/feathermd /usr/share/applications/FeatherMD.desktop 2>/dev/null || true
+    find /usr/share/icons/hicolor -name 'feathermd.png' -delete 2>/dev/null || true
+  elif command -v rpm >/dev/null 2>&1; then
+    $SUDO rpm -e feather-md 2>/dev/null || $SUDO rpm -e feathermd 2>/dev/null || true
+  fi
+}
+
+uninstall_app() {
+  stop_running_instance
+  info "Uninstalling FeatherMD..."
+  case "$OS" in
+    linux)
+      removed_something=false
+      if [ -f "$HOME/.local/bin/feathermd" ]; then
+        rm -f "$HOME/.local/bin/feathermd"
+        sub "Removed: $HOME/.local/bin/feathermd"
+        removed_something=true
+      fi
+      if [ -f "$HOME/.local/share/applications/feathermd.desktop" ]; then
+        rm -f "$HOME/.local/share/applications/feathermd.desktop"
+        sub "Removed: launcher"
+        removed_something=true
+      fi
+      if [ -d "$HOME/.local/share/icons/hicolor" ]; then
+        find "$HOME/.local/share/icons/hicolor" -name 'feathermd.png' -delete 2>/dev/null || true
+      fi
+      refresh_user_caches_linux
+      if system_pkg_installed; then
+        info "Removing system-wide package..."
+        remove_system_pkg_linux
+        sub "Removed: system package"
+        removed_something=true
+      fi
+      if [ "$removed_something" = false ]; then
+        sub "Nothing found to uninstall."
+      fi
+      ;;
+    macos)
+      if [ -d "/Applications/FeatherMD.app" ]; then
+        $SUDO rm -rf "/Applications/FeatherMD.app"
+        sub "Removed: /Applications/FeatherMD.app"
+      else
+        sub "Nothing found to uninstall."
+      fi
+      ;;
+    windows)
+      # Best-effort MSI uninstall via registry ProductCode lookup.
+      code="$(reg query 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall' /s /f FeatherMD 2>/dev/null | grep -oE '\{[0-9A-Fa-f-]+\}' | head -n1 || true)"
+      if [ -n "$code" ]; then
+        msiexec /x "$code" /qn /norestart || true
+        sub "Uninstalled via msiexec."
+      else
+        sub "No installed FeatherMD found (uninstall via Settings > Apps)."
+      fi
+      ;;
+  esac
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Clean build data (source tree untouched; package-lock.json is kept)
+# ─────────────────────────────────────────────────────────────────────────────
+clean_build_data() {
+  require_project
+  cd "$PROJECT_DIR"
+  info "Cleaning build data..."
+  rm -rf target dist node_modules
+  sub "Cleaned: target/, dist/, node_modules/"
+  sub "Kept: package-lock.json (part of the source tree). Run npm ci to restore dependencies."
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# GitHub Releases asset URL discovery (remote install path)
+# ─────────────────────────────────────────────────────────────────────────────
+release_asset_url() {
+  # $1 = extension (deb, rpm, msi, dmg, AppImage); $2 = arch hint ("" = any)
+  local ext="$1"
+  local arch_hint="$2"
+
+  local assets_json
+  assets_json="$(curl -fsSL "$API_LATEST" 2>/dev/null || true)"
+
+  if [ -n "$assets_json" ]; then
+    local match
+    match="$(printf '%s' "$assets_json" | APP_ARCH="$arch_hint" APP_EXT="$ext" python3 -c "
+import json, sys, os
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+ext = os.environ['APP_EXT'].lower()
+arch = os.environ['APP_ARCH'].lower()
+for asset in data.get('assets', []):
+    name = asset.get('name', '').lower()
+    if name.endswith('.' + ext):
+        if not arch or arch in name:
+            print(asset['browser_download_url'])
+            sys.exit(0)
+sys.exit(1)
+" 2>/dev/null || true)"
+    if [ -n "$match" ]; then
+      printf '%s\n' "$match"
+      return 0
+    fi
+  fi
+
+  # Fallback: guess common naming patterns.
+  local patterns=(
+    "${RELEASE_BASE}/FeatherMD_latest_${arch_hint}.${ext}"
+    "${RELEASE_BASE}/FeatherMD_${arch_hint}.${ext}"
+    "${RELEASE_BASE}/feathermd_${arch_hint}.${ext}"
+  )
+  local p
+  for p in "${patterns[@]}"; do
+    if curl -fsIL "$p" >/dev/null 2>&1; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+refresh_system_caches_linux() {
+  info "Refreshing desktop database..."
+  command -v update-desktop-database >/dev/null 2>&1 \
+    && $SUDO update-desktop-database -q /usr/share/applications 2>/dev/null || true
+  command -v gtk-update-icon-cache >/dev/null 2>&1 \
+    && $SUDO gtk-update-icon-cache -qf /usr/share/icons/hicolor 2>/dev/null || true
+  sub "Done."
+}
+
+download_and_install_deb() {
+  local tmp
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+
+  local url
+  url="$(release_asset_url "deb" "$PKG_ARCH")" || die "No .deb found for arch $PKG_ARCH in latest release"
+  info "Downloading: $url"
+  curl -fsSL -o "$tmp/feathermd.deb" "$url"
+  sub "Size: $(du -h "$tmp/feathermd.deb" | cut -f1)"
+
+  stop_running_instance
+  if [ "$PURGE_DATA" = true ]; then purge_user_data; fi
+
+  info "Removing previous version (if any)..."
+  remove_system_pkg_linux
+
+  info "Installing via dpkg..."
+  $SUDO dpkg -i "$tmp/feathermd.deb"
+  refresh_system_caches_linux
+}
+
+download_and_install_rpm() {
+  local tmp
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+
+  local url
+  url="$(release_asset_url "rpm" "$PKG_ARCH")" || die "No .rpm found for arch $PKG_ARCH in latest release"
+  info "Downloading: $url"
+  curl -fsSL -o "$tmp/feathermd.rpm" "$url"
+  sub "Size: $(du -h "$tmp/feathermd.rpm" | cut -f1)"
+
+  stop_running_instance
+  if [ "$PURGE_DATA" = true ]; then purge_user_data; fi
+
+  info "Removing previous version (if any)..."
+  $SUDO rpm -e feather-md 2>/dev/null || $SUDO rpm -e feathermd 2>/dev/null || true
+
+  info "Installing via rpm..."
+  $SUDO rpm -Uvh "$tmp/feathermd.rpm"
+  refresh_system_caches_linux
+}
+
+download_and_run_appimage() {
+  local tmp
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+
+  local url
+  url="$(release_asset_url "AppImage" "")" || die "No .AppImage found in latest release"
+  info "Downloading: $url"
+  curl -fsSL -o "$tmp/FeatherMD.AppImage" "$url"
+  sub "Size: $(du -h "$tmp/FeatherMD.AppImage" | cut -f1)"
+  chmod +x "$tmp/FeatherMD.AppImage"
+
+  local dest="$HOME/.local/bin"
+  mkdir -p "$dest"
+  stop_running_instance
+  if [ "$PURGE_DATA" = true ]; then purge_user_data; fi
+  mv "$tmp/FeatherMD.AppImage" "$dest/FeatherMD.AppImage"
+  sub "Installed to: $dest/FeatherMD.AppImage"
+  sub "Run with: FeatherMD.AppImage"
+}
+
+install_release_windows() {
+  local tmp
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+
+  local url
+  url="$(release_asset_url "msi" "$PKG_ARCH")" || die "No .msi found for arch $PKG_ARCH in latest release"
+  info "Downloading: $url"
+  curl -fsSL -o "$tmp/FeatherMD.msi" "$url"
+  sub "Size: $(du -h "$tmp/FeatherMD.msi" | cut -f1)"
+
+  stop_running_instance
+  if [ "$PURGE_DATA" = true ]; then purge_user_data; fi
+
+  info "Installing via msiexec..."
+  msiexec /i "$(cygpath -w "$tmp/FeatherMD.msi" 2>/dev/null || echo "$tmp/FeatherMD.msi")" /qn /norestart
+  sub "Done."
+}
+
+install_release_macos_dmg() {
+  local source="$1"
+  local tmp
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+
+  local dmg_path
+  if echo "$source" | grep -qE '^https?://'; then
+    dmg_path="$tmp/FeatherMD.dmg"
+    curl -fsSL -o "$dmg_path" "$source"
+    sub "Size: $(du -h "$dmg_path" | cut -f1)"
+  else
+    dmg_path="$source"
+    sub "Using local .dmg: $dmg_path"
+  fi
+
+  stop_running_instance
+  if [ "$PURGE_DATA" = true ]; then purge_user_data; fi
+
+  local mountpoint="/tmp/FeatherMD-$$-mount"
+  mkdir -p "$mountpoint"
+  info "Mounting .dmg..."
+  hdiutil attach "$dmg_path" -mountpoint "$mountpoint" -nobrowse -quiet
+
+  info "Copying FeatherMD.app to /Applications..."
+  if [ -d "$mountpoint/FeatherMD.app" ]; then
+    $SUDO rm -rf "/Applications/FeatherMD.app" 2>/dev/null || true
+    $SUDO cp -R "$mountpoint/FeatherMD.app" /Applications/
+  else
+    local found
+    found="$(find "$mountpoint" -maxdepth 2 -name '*.app' | head -n1)"
+    if [ -z "$found" ]; then
+      hdiutil detach "$mountpoint" -quiet
+      die "No .app found in .dmg"
+    fi
+    $SUDO rm -rf "/Applications/FeatherMD.app" 2>/dev/null || true
+    $SUDO cp -R "$found" /Applications/
+  fi
+
+  hdiutil detach "$mountpoint" -quiet
+  sub "Installed to /Applications/FeatherMD.app"
+}
+
+install_release_macos() {
+  local url=""
+  url="$(release_asset_url "dmg" "$PKG_ARCH" 2>/dev/null || true)"
+  if [ -n "$url" ]; then
+    info "Pre-built .dmg available — downloading..."
+    install_release_macos_dmg "$url"
+    return
+  fi
+  die "No pre-built .dmg found for arch $PKG_ARCH. Clone the repo and run: scripts/feather-md --local"
+}
+
+install_release() {
+  case "$OS" in
+    linux)
+      info "Remote install (latest GitHub release)"
+      if command -v dpkg >/dev/null 2>&1; then
+        download_and_install_deb
+      elif command -v rpm >/dev/null 2>&1; then
+        download_and_install_rpm
+      else
+        info "No dpkg or rpm found — falling back to AppImage"
+        download_and_run_appimage
+      fi
+      ;;
+    windows) install_release_windows ;;
+    macos)   install_release_macos   ;;
+  esac
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Main dispatch
+# ─────────────────────────────────────────────────────────────────────────────
+echo ""
+
+if [ "$purge_requested_only" = true ]; then
+  purge_user_data
+  exit 0
+fi
+
+case "$MODE" in
+  clean)
+    clean_build_data
+    exit 0
+    ;;
+  uninstall)
+    uninstall_app
+    if [ "$PURGE_DATA" = true ]; then purge_user_data; fi
+    echo ""
+    info "Uninstall complete!"
+    exit 0
+    ;;
+esac
+
+if [ "$CLEAN_FIRST" = true ]; then
+  clean_build_data
+  echo ""
+fi
+
+case "$MODE" in
+  release)    install_release ;;
+  build-only) run_local_build ;;
+  local|"")
+    if [ -z "$MODE" ] && [ -z "$PROJECT_DIR" ]; then
+      install_release
+    else
+      run_local_build
+      stop_running_instance
+      if [ "$PURGE_DATA" = true ]; then purge_user_data; fi
+      direct_install_bundle
+    fi
+    ;;
+esac
+
+echo ""
+info "Done!"
+case "$MODE" in
+  release|local|"")
+    if [ "$PURGE_DATA" = true ]; then
+      sub "User data was PURGED — the app will start with defaults."
+    else
+      sub "User data preserved. To wipe: re-run with --purge-data"
+    fi
+    ;;
+esac
+echo ""

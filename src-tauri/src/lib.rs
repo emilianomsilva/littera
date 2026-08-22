@@ -319,7 +319,7 @@ pub fn run() {
     };
 
     if lock_file.try_lock_exclusive().is_ok() {
-        let app = tauri::Builder::default()
+        tauri::Builder::default()
             .plugin(tauri_plugin_fs::init())
             .plugin(tauri_plugin_dialog::init())
             .plugin(tauri_plugin_window_state::Builder::default().build())
@@ -383,8 +383,6 @@ pub fn run() {
             })
             .run(tauri::generate_context!())
             .expect("error while running tauri application");
-
-        let _ = app;
     } else {
         let args_path = argsfile_path();
         if !md_files.is_empty() {
