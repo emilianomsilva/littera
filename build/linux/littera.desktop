@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=littera
+Exec=littera
+Icon=littera
+Categories=Development;
+Terminal=false
+Keywords=wails
+Version=1.0
+StartupNotify=false

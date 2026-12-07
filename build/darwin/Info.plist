@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+	<dict>
+		<key>CFBundleDocumentTypes</key>
+		<array>
+			<dict>
+				<key>CFBundleTypeExtensions</key>
+				<array>
+					<string>md</string>
+				</array>
+				<key>CFBundleTypeIconFile</key>
+				<string/>
+				<key>CFBundleTypeMimeType</key>
+				<string>text/markdown</string>
+				<key>CFBundleTypeName</key>
+				<string>Markdown Document</string>
+				<key>CFBundleTypeRole</key>
+				<string>Editor</string>
+			</dict>
+			<dict>
+				<key>CFBundleTypeExtensions</key>
+				<array>
+					<string>markdown</string>
+				</array>
+				<key>CFBundleTypeIconFile</key>
+				<string/>
+				<key>CFBundleTypeMimeType</key>
+				<string>text/markdown</string>
+				<key>CFBundleTypeName</key>
+				<string>Markdown Document</string>
+				<key>CFBundleTypeRole</key>
+				<string>Editor</string>
+			</dict>
+			<dict>
+				<key>CFBundleTypeExtensions</key>
+				<array>
+					<string>typ</string>
+				</array>
+				<key>CFBundleTypeIconFile</key>
+				<string/>
+				<key>CFBundleTypeMimeType</key>
+				<string>text/typst</string>
+				<key>CFBundleTypeName</key>
+				<string>Typst Document</string>
+				<key>CFBundleTypeRole</key>
+				<string>Editor</string>
+			</dict>
+		</array>
+		<key>CFBundleExecutable</key>
+		<string>littera</string>
+		<key>CFBundleGetInfoString</key>
+		<string>Typst + Markdown IDE with host terminal, Typst and Pandoc</string>
+		<key>CFBundleIconFile</key>
+		<string>icons</string>
+		<key>CFBundleIconName</key>
+		<string>appicon</string>
+		<key>CFBundleIdentifier</key>
+		<string>com.littera.ide</string>
+		<key>CFBundleName</key>
+		<string>Littera</string>
+		<key>CFBundlePackageType</key>
+		<string>APPL</string>
+		<key>CFBundleShortVersionString</key>
+		<string>0.1.1</string>
+		<key>CFBundleVersion</key>
+		<string>0.1.1</string>
+		<key>LSMinimumSystemVersion</key>
+		<string>12.0.0</string>
+		<key>NSHighResolutionCapable</key>
+		<string>true</string>
+		<key>NSHumanReadableCopyright</key>
+		<string>(c) 2026, Emiliano M. Silva</string>
+	</dict>
+</plist>

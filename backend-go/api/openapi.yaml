@@ -1,0 +1,127 @@
+openapi: 3.0.3
+info:
+  title: littera-go
+  version: 0.1.1
+  description: Go sidecar unificado (HTTP + sidecar). Substitui src-tauri Rust.
+servers:
+  - url: http://127.0.0.1:{port}/v1
+    variables:
+      port: { default: "4173" }
+security:
+  - bearer: []
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer }
+  schemas:
+    AppError:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, example: conflict }
+        message: { type: string }
+    FileEntry:
+      type: object
+      required: [name, path, isDir, is_dir]
+      properties:
+        name: { type: string }
+        path: { type: string }
+        isDir: { type: boolean }
+        is_dir: { type: boolean }
+        extension: { type: string, nullable: true }
+        size: { type: integer }
+        modified: { type: integer, nullable: true }
+    Document:
+      type: object
+      required: [id, name, text, savedText, revision, savedRevision, owner]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        path: { type: string, nullable: true }
+        text: { type: string }
+        savedText: { type: string }
+        revision: { type: integer }
+        savedRevision: { type: integer }
+        diskVersion: { type: string, nullable: true }
+        owner: { type: string }
+paths:
+  /healthz: { get: { responses: { "200": { description: ok } } } }
+  /version: { get: { responses: { "200": { description: app version } } } }
+  /bootstrap: { get: { responses: { "200": { description: BootstrapState } } } }
+  /recovery/acknowledge: { post: { responses: { "200": { description: ok } } } }
+  /auth/authorize: { post: { responses: { "200": { description: canonical authorized path } } } }
+  /workspaces/open: { post: { responses: { "200": { description: FileEntry array } } } }
+  /workspaces/close: { post: { responses: { "200": { description: ok } } } }
+  /workspaces/list: { get: { responses: { "200": { description: FileEntry array } } } }
+  /fs/read: { post: { responses: { "200": { description: content } } } }
+  /fs/write: { post: { responses: { "200": { description: WriteOutcome } } } }
+  /fs/create: { post: { responses: { "200": { description: ok } } } }
+  /fs/delete: { post: { responses: { "200": { description: ok } } } }
+  /fs/rename: { post: { responses: { "200": { description: ok } } } }
+  /fs/info: { get: { responses: { "200": { description: FileEntry } } } }
+  /fs/exists: { get: { responses: { "200": { description: "{exists}" } } } }
+  /documents/open: { post: { responses: { "200": { description: Document } } } }
+  /documents/sync: { post: { responses: { "200": { description: ok } } } }
+  /documents/save: { post: { responses: { "200": { description: Document }, "409": { description: conflict } } } }
+  /documents/read: { post: { responses: { "200": { description: Document } } } }
+  /documents/accept-reload: { post: { responses: { "200": { description: Document } } } }
+  /documents/forget: { post: { responses: { "200": { description: ok } } } }
+  /documents/migrate: { post: { responses: { "200": { description: "{migrated}" } } } }
+  /window/state: { post: { responses: { "200": { description: ok } } } }
+  /window/close: { post: { responses: { "200": { description: ok } } } }
+  /search: { post: { responses: { "200": { description: bounded 1000/10k } } } }
+  /search/cancel: { post: { responses: { "200": { description: ok } } } }
+  /files/list: { get: { responses: { "200": { description: FileListResponse } } } }
+  /tags/list: { get: { responses: { "200": { description: TagCount array } } } }
+  /tags/rename: { post: { responses: { "200": { description: RenameTagResult } } } }
+  /graph: { get: { responses: { "200": { description: GraphResponse } } } }
+  /citations/format: { post: { responses: { "200": { description: CitationsResult } } } }
+  /bib/files: { get: { responses: { "200": { description: bib file paths } } } }
+  /bib/keys: { get: { responses: { "200": { description: bib citation keys } } } }
+  /projects/read: { get: { responses: { "200": { description: ProjectDescriptor } } } }
+  /projects/save: { post: { responses: { "200": { description: ok } } } }
+  /projects/combine: { post: { responses: { "200": { description: ProjectCombineResult } } } }
+  /projects/locate: { get: { responses: { "200": { description: ProjectLocateResult } } } }
+  /proofing/status: { get: { responses: { "200": { description: ProofStatus } } } }
+  /proofing/spell: { post: { responses: { "200": { description: SpellIssue array } } } }
+  /proofing/languagetool: { post: { responses: { "200": { description: WritingIssue array } } } }
+  /proofing/readability: { post: { responses: { "200": { description: ReadabilityScores } } } }
+  /lint/markdown: { post: { responses: { "200": { description: WritingIssue array } } } }
+  /lint/typst: { post: { responses: { "200": { description: WritingIssue array } } } }
+  /targets/get: { get: { responses: { "200": { description: "{words}" } } } }
+  /targets/set: { post: { responses: { "200": { description: ok } } } }
+  /wikilinks/preview: { post: { responses: { "200": { description: WikilinkPreview } } } }
+  /wikilinks/apply: { post: { responses: { "200": { description: WikilinkApplyResult } } } }
+  /replace: { post: { responses: { "200": { description: ReplaceResult } } } }
+  /watch: { post: { responses: { "200": { description: "{path}" } } } }
+  /unwatch: { post: { responses: { "200": { description: ok } } } }
+  /events: { get: { responses: { "200": { description: SSE disk-change & open-files } } } }
+  /markdown/render: { post: { responses: { "200": { description: "{html}" } } } }
+  /typst/svg: { post: { responses: { "200": { description: "{svg,diagnostics}" } } } }
+  /typst/pdf: { post: { responses: { "200": { description: "{pdf}" } } } }
+  /typst/status: { get: { responses: { "200": { description: "{available,version}" } } } }
+  /typst/export-pdf: { post: { responses: { "200": { description: "{path}" } } } }
+  /pandoc/status: { get: { responses: { "200": { description: "{available,version}" } } } }
+  /pandoc/convert: { post: { responses: { "200": { description: ok } } } }
+  /pandoc/convert-advanced: { post: { responses: { "200": { description: ok } } } }
+  /pandoc/engines: { get: { responses: { "200": { description: engine availability map } } } }
+  /pandoc/import: { post: { responses: { "200": { description: ImportResult } } } }
+  /images/save: { post: { responses: { "200": { description: "{path}" } } } }
+  /images/read: { get: { responses: { "200": { description: "{dataUrl}" } } } }
+  /export/html: { post: { responses: { "200": { description: ok } } } }
+  /pty: { post: { responses: { "200": { description: "{id}" } } } }
+  /pty/{id}/{action}:
+    post: { parameters: [{ name: id, in: path }, { name: action, in: path }], responses: { "200": { description: ok } } }
+    delete: { parameters: [{ name: id, in: path }, { name: action, in: path }], responses: { "200": { description: ok } } }
+  /exec: { post: { responses: { "501": { description: use_pty stub } } } }
+  /toolchain/status: { get: { responses: { "200": { description: ToolStatus } } } }
+  /toolchain/download: { post: { responses: { "200": { description: ToolStatus } } } }
+  /toolchain/ensure: { post: { responses: { "200": { description: ToolStatus array } } } }
+  /os/open-files: { post: { responses: { "200": { description: ok } } } }
+  /os/pending-files: { get: { responses: { "200": { description: path array } } } }
+  /mermaid/fix: { post: { responses: { "200": { description: "{fixed,changed}" } } } }
+  /transfer/create: { post: { responses: { "200": { description: "{token,target}" } } } }
+  /transfer/receive: { post: { responses: { "200": { description: Document } } } }
+  /transfer/ack: { post: { responses: { "200": { description: ok } } } }
+  /quit/request: { post: { responses: { "200": { description: window list } } } }
+  /quit/ready: { post: { responses: { "200": { description: "{allReady}" } } } }
+  /quit/cancel: { post: { responses: { "200": { description: ok } } } }

@@ -1,0 +1,17 @@
+{
+	"fixed": {
+		"file_version": "0.1.1",
+		"product_version": "0.1.1"
+	},
+	"info": {
+		"0409": {
+			"FileVersion": "0.1.1",
+			"ProductVersion": "0.1.1",
+			"CompanyName": "Littera",
+			"FileDescription": "IDE for Typst and Markdown",
+			"LegalCopyright": "(c) 2026, Emiliano M. Silva",
+			"ProductName": "Littera",
+			"Comments": "Typst + Markdown IDE with host terminal, Typst and Pandoc"
+		}
+	}
+}
