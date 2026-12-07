@@ -1,4 +1,4 @@
-import { Show, createEffect, onCleanup } from 'solid-js';
+import { For, Show, createEffect, onCleanup } from 'solid-js';
 import { BookOpen, List, Moon, ZoomIn, ZoomOut, Image as ImageIcon } from 'lucide-solid';
 import type { DocFile } from '../data';
 import type { ThemeTokens } from '../themes';
@@ -12,6 +12,8 @@ interface UnifiedViewerProps {
   readingMode: boolean;
   typstSvg?: string | null;
   typstCompiling?: boolean;
+  typstDiags?: { line: number; column: number; message: string; severity: string }[];
+  onGotoLine?: (line: number) => void;
   onOpenWikilink?: (target: string) => void;
   onOpenTag?: (tag: string) => void;
   onZoomChange: (next: number) => void;
@@ -243,9 +245,8 @@ export default function UnifiedViewer(props: UnifiedViewerProps) {
 
   // Render sanitized Typst SVG output once typstRef is mounted.
   createEffect(() => {
-    const compiling = Boolean(props.typstCompiling);
     const svg = props.typstSvg;
-    if (docKind() === 'typst' && !compiling && typstRef) {
+    if (docKind() === 'typst' && typstRef) {
       typstRef.innerHTML = svg ? sanitizeHtml(svg) : '';
     }
   });
@@ -420,35 +421,61 @@ export default function UnifiedViewer(props: UnifiedViewerProps) {
           </Show>
 
           <Show when={docKind() === 'typst'}>
-            <div
-              style={{
-                'max-width': '72ch',
-                margin: '0 auto',
-                'font-family': '"New Computer Modern", "Latin Modern", serif',
-              }}
-            >
-              <Show when={props.typstCompiling}>
-                <div style={{ color: props.theme.muted, 'font-size': '13px', padding: '12px 0' }}>Compiling Typst…</div>
-              </Show>
-              <Show when={!props.typstCompiling && props.typstSvg}>
+            {(() => {
+              const diags = () => props.typstDiags ?? [];
+              const hasErrors = () => diags().some((d) => d.severity === 'error');
+              return (
                 <div
-                  ref={typstRef}
-                  class="typst-svg-pages"
                   style={{
-                    background: '#ffffff',
-                    'border-radius': '6px',
-                    padding: '12px',
-                    filter: props.darkPage ? 'invert(0.92) hue-rotate(180deg)' : undefined,
+                    'max-width': '72ch',
+                    margin: '0 auto',
+                    'font-family': '"New Computer Modern", "Latin Modern", serif',
                   }}
-                />
-              </Show>
-              <Show when={!props.typstCompiling && !props.typstSvg}>
-                <pre style={{ 'white-space': 'pre-wrap', 'font-family': 'inherit' }}>{content()}</pre>
-                <div style={{ color: props.theme.muted, 'font-size': '12px', 'margin-top': '8px' }}>
-                  Live SVG preview unavailable — check the Diagnostics tab.
+                >
+                  <Show when={props.typstCompiling}>
+                    <div style={{ color: props.theme.muted, 'font-size': '13px', padding: '8px 0' }}>Compiling Typst…</div>
+                  </Show>
+                  <Show when={diags().length > 0}>
+                    <div class="typst-error-box" role="alert">
+                      <div class="typst-error-title">
+                        {hasErrors() ? 'Typst compilation failed' : 'Typst warnings'} ({diags().length})
+                      </div>
+                      <For each={diags()}>
+                        {(d) => (
+                          <button
+                            type="button"
+                            class={`typst-error-item ${d.line > 0 ? 'clickable' : ''}`}
+                            style={{ color: d.severity === 'warning' ? props.theme.warn : props.theme.err }}
+                            onClick={() => { if (d.line > 0) props.onGotoLine?.(d.line); }}
+                          >
+                            {d.severity}{d.line > 0 ? `:${d.line}:${d.column}` : ''} — {d.message}
+                          </button>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+                  <Show when={props.typstSvg}>
+                    <div
+                      ref={typstRef}
+                      class="typst-svg-pages"
+                      style={{
+                        background: '#ffffff',
+                        'border-radius': '6px',
+                        padding: '12px',
+                        opacity: hasErrors() ? 0.45 : 1,
+                        filter: props.darkPage ? 'invert(0.92) hue-rotate(180deg)' : undefined,
+                      }}
+                    />
+                  </Show>
+                  <Show when={!props.typstCompiling && !props.typstSvg && diags().length === 0}>
+                    <pre style={{ 'white-space': 'pre-wrap', 'font-family': 'inherit' }}>{content()}</pre>
+                    <div style={{ color: props.theme.muted, 'font-size': '12px', 'margin-top': '8px' }}>
+                      Live SVG preview unavailable — check the Diagnostics tab.
+                    </div>
+                  </Show>
                 </div>
-              </Show>
-            </div>
+              );
+            })()}
           </Show>
 
           <Show when={docKind() === 'pdf'}>

@@ -794,6 +794,51 @@ html, body, #root {
   cursor: help;
 }
 
+.cm-diag-error {
+  text-decoration: underline wavy var(--err);
+  text-decoration-skip-ink: none;
+  cursor: help;
+}
+
+.typst-error-box {
+  border: 1px solid var(--err);
+  background: rgba(220, 38, 38, 0.08);
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-family: var(--code-font);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.typst-error-title {
+  font-family: inherit;
+  font-weight: 700;
+  color: var(--err);
+  font-size: 12px;
+}
+
+.typst-error-item {
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  text-align: left;
+  font: inherit;
+  color: var(--text);
+  display: block;
+}
+
+.typst-error-item.clickable {
+  cursor: pointer;
+}
+
+.typst-error-item.clickable:hover {
+  text-decoration: underline;
+}
+
 .cm-typ-comment {
   color: var(--muted);
   font-style: italic;

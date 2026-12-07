@@ -157,7 +157,7 @@ export default function App() {
   const [fileSort, setFileSort] = createSignal('name-asc');
 
   // Center split preview + bottom panel (Terminal / Diagnostics / Output)
-  const [viewerOpen, setViewerOpen] = createSignal(true);
+  const [viewerOpen, setViewerOpen] = createSignal(false);
   const [editorRatio, setEditorRatio] = createSignal(0.5);
   const [viewerZoom, setViewerZoom] = createSignal(100);
   const [viewerDarkPage, setViewerDarkPage] = createSignal(false);
@@ -259,13 +259,54 @@ export default function App() {
   const theme = createMemo(() => resolveTheme(themeId()));
   const openDocs = createMemo(() => openTabIds().map((id) => docs().find((d) => d.id === id)).filter((d): d is DocFile => Boolean(d)));
   const activeDoc = createMemo(() => docs().find((d) => d.id === activeId()) ?? null);
+  const activeDocMeta = createMemo(
+    () => {
+      const d = activeDoc();
+      return d ? { id: d.id, path: d.path, kind: d.kind, name: d.name } : null;
+    },
+    undefined,
+    { equals: (a, b) => a?.id === b?.id && a?.path === b?.path && a?.kind === b?.kind && a?.name === b?.name },
+  );
+  const tagNamesList = createMemo(() => workspaceTags().map((item) => item.tag));
+  const filteredLintIssues = createMemo(() => [
+    ...lintIssues().filter((m) => m.line > 0),
+    ...typstDiags()
+      .filter((d) => d.line > 0)
+      .map((d) => ({
+        line: d.line,
+        column: Math.max(1, d.column),
+        length: 8,
+        message: d.message,
+        severity: d.severity,
+      })),
+  ]);
 
   const wordCount = createMemo(() => {
     const content = activeDoc()?.content ?? '';
-    return content.trim().split(/\s+/).filter(Boolean).length;
+    let count = 0;
+    let inWord = false;
+    for (let i = 0; i < content.length; i++) {
+      const c = content.charCodeAt(i);
+      const ws = c === 32 || c === 10 || c === 13 || c === 9;
+      if (ws) {
+        inWord = false;
+      } else if (!inWord) {
+        inWord = true;
+        count++;
+      }
+    }
+    return count;
   });
   const charCount = createMemo(() => (activeDoc()?.content ?? '').length);
-  const lineCount = createMemo(() => (activeDoc()?.content ?? '').split('\n').length);
+  const lineCount = createMemo(() => {
+    const content = activeDoc()?.content ?? '';
+    if (!content) return 1;
+    let lines = 1;
+    for (let i = 0; i < content.length; i++) {
+      if (content.charCodeAt(i) === 10) lines++;
+    }
+    return lines;
+  });
 
   const emitInsert = (text: string) => window.dispatchEvent(new CustomEvent('littera:insert-text', { detail: text }));
   const emitFormat = (kind: string) => window.dispatchEvent(new CustomEvent('littera:format', { detail: kind }));
@@ -329,16 +370,24 @@ export default function App() {
       return false;
     }
     if (!doc.dirty && !silent && !force) return true;
+    const submittedText = doc.content;
 
     if (docMode()) {
       try {
         const saved = await saveDocument(toBackendDoc(doc), null, force);
         setDocs((prev) =>
-          prev.map((d) =>
-            d.id === doc.id
-              ? { ...d, content: saved.text, baseContent: saved.savedText, dirty: false, revision: saved.revision, name: saved.name }
-              : d,
-          ),
+          prev.map((d) => {
+            if (d.id !== doc.id) return d;
+            const unchanged = d.content === submittedText;
+            return {
+              ...d,
+              content: unchanged ? saved.text : d.content,
+              baseContent: saved.savedText,
+              dirty: !unchanged,
+              revision: saved.revision,
+              name: saved.name,
+            };
+          }),
         );
         if (!silent) pushToast('ok', `Saved ${doc.name}`);
         return true;
@@ -361,14 +410,20 @@ export default function App() {
     }
 
     try {
-      const out = await writeFile(doc.path, doc.content, force ? null : doc.baseContent);
+      const out = await writeFile(doc.path, submittedText, force ? null : doc.baseContent);
       if (out.conflict) {
         setConflictDoc(doc);
         setConflictCurrent(out.current ?? '');
         pushToast('error', `Conflict: ${doc.name} changed on disk`);
         return false;
       }
-      setDocs((prev) => prev.map((d) => (d.id === doc.id ? { ...d, dirty: false, baseContent: doc.content } : d)));
+      setDocs((prev) =>
+        prev.map((d) => {
+          if (d.id !== doc.id) return d;
+          const unchanged = d.content === submittedText;
+          return { ...d, dirty: !unchanged, baseContent: submittedText };
+        }),
+      );
       if (!silent) pushToast('ok', `Saved ${doc.name}`);
       return true;
     } catch (e) {
@@ -791,8 +846,17 @@ export default function App() {
     const doc = activeDoc();
     if (!doc) return;
     if (doc.kind === 'typst') {
-      const svg = typstSvg() || (await compileTypst(doc.path, doc.content).then((r) => r.svg).catch(() => null));
-      setPreviewHtml(svg ? `<div class="typst-svg-wrap">${svg}</div>` : `<pre>${escapeHtml(doc.content)}</pre>`);
+      const res = await compileTypst(doc.path, doc.content).catch((e) => ({
+        pdf: null,
+        svg: null,
+        diagnostics: [{ line: 0, column: 0, message: errMsg(e), severity: 'error' }],
+      }));
+      const diags = res.diagnostics ?? [];
+      const diagBox = diags.length > 0
+        ? `<div class="typst-error-box"><div class="typst-error-title">Typst diagnostics (${diags.length})</div>${diags.map((d) => `<div class="typst-error-item">${escapeHtml(String(d.severity))}${d.line > 0 ? `:${d.line}:${d.column}` : ''} — ${escapeHtml(d.message)}</div>`).join('')}</div>`
+        : '';
+      const body = res.svg ? `<div class="typst-svg-wrap">${res.svg}</div>` : (!diagBox ? `<pre>${escapeHtml(doc.content)}</pre>` : '');
+      setPreviewHtml(`${diagBox}${body}`);
       setPreviewOpen(true);
       return;
     }
@@ -1095,7 +1159,7 @@ export default function App() {
         .then((disk) => {
           const cur = activeDoc();
           if (!cur || cur.path !== changed) return;
-          if (disk === cur.content) {
+          if (disk === cur.content || disk === cur.baseContent) {
             setExternalBanner(false);
             return;
           }
@@ -1244,7 +1308,8 @@ export default function App() {
     fetchProofStatus().then(setProofStatus).catch(() => setProofStatus(null));
   });
   createEffect(() => {
-    const doc = activeDoc();
+    const doc = activeDocMeta();
+    treeTick();
     if (!doc) {
       setExportBibFiles([]);
       setExportProject(null);
@@ -1304,7 +1369,7 @@ export default function App() {
 
   // Per-file writing target for the active document.
   createEffect(() => {
-    const doc = activeDoc();
+    const doc = activeDocMeta();
     treeTick();
     if (!doc) {
       setFileTarget(0);
@@ -1450,6 +1515,7 @@ export default function App() {
   let typstSeq = 0;
   let typstInflight = false;
   let lastCompiled = { id: '', text: '' };
+  let lastSvgDocId = '';
   let typstViewerWasOpen = false;
   createEffect(() => {
     const doc = activeDoc();
@@ -1460,6 +1526,7 @@ export default function App() {
     if (!doc || doc.kind !== 'typst' || !showPreview) {
       setTypstDiags([]);
       setTypstSvg(null);
+      lastSvgDocId = '';
       setTypstMs(null);
       setTypstCompiling(false);
       return;
@@ -1467,6 +1534,10 @@ export default function App() {
     const text = doc.content;
     const path = doc.path;
     const id = doc.id;
+    if (lastSvgDocId && lastSvgDocId !== id) {
+      setTypstSvg(null);
+      lastSvgDocId = '';
+    }
     if (lastCompiled.id === id && lastCompiled.text === text) {
       setTypstCompiling(false);
       return;
@@ -1485,7 +1556,12 @@ export default function App() {
         .then((res) => {
           if (seq !== typstSeq || activeDoc()?.id !== id) return;
           lastCompiled = { id, text };
-          setTypstSvg(res.svg);
+          if (res.svg) {
+            setTypstSvg(res.svg);
+            lastSvgDocId = id;
+          } else if (lastSvgDocId !== id) {
+            setTypstSvg(null);
+          }
           setTypstDiags(
             (res.diagnostics ?? []).map((d) => ({
               line: d.line,
@@ -1498,7 +1574,7 @@ export default function App() {
         })
         .catch((e) => {
           if (seq !== typstSeq || activeDoc()?.id !== id) return;
-          setTypstSvg(null);
+          if (lastSvgDocId !== id) setTypstSvg(null);
           setTypstDiags([{ line: 0, column: 0, message: errMsg(e), severity: 'error' }]);
           setTypstMs(null);
         })
@@ -1513,12 +1589,21 @@ export default function App() {
 
   // Autosave 1.5s after typing pauses
   let autosaveTimer: number | undefined;
+  let lastAuto = { id: '', text: '' };
   createEffect(() => {
     const doc = activeDoc();
-    void doc?.content;
+    const docId = doc?.id;
+    const dirty = doc?.dirty;
+    const text = doc?.content ?? '';
+    if (!docId || !dirty) {
+      window.clearTimeout(autosaveTimer);
+      lastAuto = { id: docId ?? '', text: '' };
+      return;
+    }
+    if (lastAuto.id === docId && lastAuto.text === text) return;
+    lastAuto = { id: docId, text };
     window.clearTimeout(autosaveTimer);
-    if (!doc || !doc.dirty) return;
-    autosaveTimer = window.setTimeout(() => { void saveDocById(doc.id, true); }, 1500);
+    autosaveTimer = window.setTimeout(() => { void saveDocById(docId, true); }, 1500);
   });
   onCleanup(() => window.clearTimeout(autosaveTimer));
 
@@ -1534,12 +1619,14 @@ export default function App() {
       return;
     }
     if (lastSync.id === doc.id && lastSync.text === doc.content) return;
+    const snapshot = doc;
+    const submittedText = doc.content;
+    const sentRev = doc.revision + 1;
     window.clearTimeout(syncTimer);
     syncTimer = window.setTimeout(() => {
-      const sentRev = doc.revision + 1;
-      lastSync = { id: doc.id, text: doc.content };
-      syncDocuments([{ ...toBackendDoc(doc), text: doc.content, revision: sentRev }])
-        .then(() => setDocs((prev) => prev.map((d) => (d.id === doc.id && d.revision < sentRev ? { ...d, revision: sentRev } : d))))
+      lastSync = { id: snapshot.id, text: submittedText };
+      syncDocuments([{ ...toBackendDoc(snapshot), text: submittedText, revision: sentRev }])
+        .then(() => setDocs((prev) => prev.map((d) => (d.id === snapshot.id && d.revision < sentRev ? { ...d, revision: sentRev } : d))))
         .catch(() => {});
     }, 1000);
   });
@@ -1866,12 +1953,12 @@ export default function App() {
                     focusMode={focusMode()}
                     theme={theme()}
                     noteNames={workspaceNoteNames()}
-                    tagNames={workspaceTags().map((t) => t.tag)}
+                    tagNames={tagNamesList()}
                     citeKeys={citeKeys()}
                     spellWords={spellWords()}
                     snippets={allSnippets()}
                     mode={doc().kind === 'typst' ? 'typst' : doc().kind === 'markdown' ? 'markdown' : 'other'}
-                    lintIssues={lintIssues().filter((m) => m.line > 0)}
+                    lintIssues={filteredLintIssues()}
                     onContentChange={(next) => {
                       const id = doc().id;
                       setDocs((prev) => prev.map((d) => (d.id === id ? { ...d, content: next, dirty: true } : d)));
@@ -1914,6 +2001,8 @@ export default function App() {
                 readingMode={viewerReadingMode()}
                 typstSvg={typstSvg()}
                 typstCompiling={typstCompiling()}
+                typstDiags={typstDiags()}
+                onGotoLine={gotoLine}
                 onOpenWikilink={(target) => void openOrCreateWikilink(target)}
                 onOpenTag={triggerTagSearch}
                 onZoomChange={setViewerZoom}

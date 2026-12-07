@@ -37,7 +37,17 @@ export default function RightSidebar(props: RightSidebarProps) {
   const [citations, setCitations] = createSignal<FormattedCitationDto[]>([]);
   const [citationsTruncated, setCitationsTruncated] = createSignal(false);
 
+  const docIdentity = createMemo(
+    () => {
+      const d = props.activeDoc;
+      return d ? { id: d.id, path: d.path, name: d.name, kind: d.kind } : null;
+    },
+    undefined,
+    { equals: (a, b) => a?.id === b?.id && a?.path === b?.path && a?.name === b?.name && a?.kind === b?.kind },
+  );
+
   const headings = createMemo(() => {
+    if (props.tab !== 'toc') return [];
     const doc = props.activeDoc;
     if (!doc) return [];
     const lines = doc.content.split('\n');
@@ -71,6 +81,7 @@ export default function RightSidebar(props: RightSidebarProps) {
   });
 
   const citedKeys = createMemo<string[]>(() => {
+    if (props.tab !== 'references') return [];
     const text = props.activeDoc?.content ?? '';
     const seen = new Set<string>();
     const re = /@([a-zA-Z0-9_:\-.]+)/g;
@@ -100,7 +111,7 @@ export default function RightSidebar(props: RightSidebarProps) {
 
   // Formatted bibliography for the active document's [@keys].
   createEffect(() => {
-    const doc = props.activeDoc;
+    const doc = docIdentity();
     const keys = citedKeys();
     if (!doc || props.tab !== 'references' || keys.length === 0) {
       setCitations([]);
@@ -127,7 +138,7 @@ export default function RightSidebar(props: RightSidebarProps) {
   });
 
   createEffect(() => {
-    const doc = props.activeDoc;
+    const doc = docIdentity();
     const tab = props.tab;
     const wss = props.workspaces;
     if (!doc || tab !== 'relatedFiles' || wss.length === 0) {
@@ -156,7 +167,7 @@ export default function RightSidebar(props: RightSidebarProps) {
   });
 
   createEffect(() => {
-    const doc = props.activeDoc;
+    const doc = docIdentity();
     const tab = props.tab;
     const wss = props.workspaces;
     if (!doc || tab !== 'attachments' || wss.length === 0) {

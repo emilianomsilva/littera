@@ -23,7 +23,7 @@ interface MarkdownEditorPaneProps {
   spellWords: Record<string, string[]>;
   snippets: Snippet[];
   mode: 'markdown' | 'typst' | 'other';
-  lintIssues: { line: number; column: number; length: number }[];
+  lintIssues: { line: number; column: number; length: number; message?: string; severity?: string }[];
   onContentChange: (next: string) => void;
   onSave: () => void;
   onCursorChange: (line: number, col: number) => void;
@@ -166,14 +166,22 @@ function buildTypstDecorations(): Extension[] {
   ];
 }
 
-function buildLintDecorations(ranges: { line: number; column: number; length: number }[], doc: { lines: number; line: (n: number) => { from: number; to: number } }): Extension {
+function buildLintDecorations(
+  ranges: { line: number; column: number; length: number; message?: string; severity?: string }[],
+  doc: { lines: number; line: (n: number) => { from: number; to: number } },
+): Extension {
   const decos = ranges.flatMap((r) => {
     try {
       const ln = doc.line(Math.min(Math.max(1, r.line), doc.lines));
       const from = Math.min(ln.from + Math.max(0, r.column - 1), ln.to);
       const to = Math.min(from + Math.max(1, r.length), ln.to);
       if (to <= from) return [];
-      return [Decoration.mark({ class: 'cm-lint-error' }).range(from, to)];
+      return [
+        Decoration.mark({
+          class: r.severity === 'error' ? 'cm-diag-error' : 'cm-lint-error',
+          attributes: r.message ? { title: r.message } : undefined,
+        }).range(from, to),
+      ];
     } catch {
       return [];
     }
@@ -249,7 +257,9 @@ export default function MarkdownEditorPane(props: MarkdownEditorPaneProps) {
   let hostRef!: HTMLDivElement;
   let view: EditorView | undefined;
   let lastPath = '';
+  let lastSyncedValue = '';
   let applyingExternal = false;
+  let typewriterRaf: number | undefined;
   const syntaxComp = new Compartment();
   const themeComp = new Compartment();
   const spellComp = new Compartment();
@@ -374,15 +384,20 @@ export default function MarkdownEditorPane(props: MarkdownEditorPaneProps) {
             snippetSession = null;
           }
         }
-        if (u.docChanged && !applyingExternal) {
-          props.onContentChange(u.state.doc.toString());
+        if (applyingExternal) return;
+        if (u.docChanged) {
+          const next = u.state.doc.toString();
+          lastSyncedValue = next;
+          props.onContentChange(next);
         }
         if (u.selectionSet || u.docChanged) {
           const head = u.state.selection.main.head;
           const ln = u.state.doc.lineAt(head);
           props.onCursorChange(ln.number, head - ln.from + 1);
-          if (props.typewriter && (u.selectionSet || u.docChanged)) {
-            requestAnimationFrame(() => {
+          if (props.typewriter) {
+            if (typewriterRaf !== undefined) cancelAnimationFrame(typewriterRaf);
+            typewriterRaf = requestAnimationFrame(() => {
+              typewriterRaf = undefined;
               view?.dispatch({ effects: EditorView.scrollIntoView(head, { y: 'center' }) });
             });
           }
@@ -417,6 +432,7 @@ export default function MarkdownEditorPane(props: MarkdownEditorPaneProps) {
 
     view = new EditorView({ state: startState, parent: hostRef });
     lastPath = props.path;
+    lastSyncedValue = props.content;
 
     const onInsert = (e: Event) => {
       if (!view) return;
@@ -475,6 +491,7 @@ export default function MarkdownEditorPane(props: MarkdownEditorPaneProps) {
     window.addEventListener('littera:format', onFormat);
 
     onCleanup(() => {
+      if (typewriterRaf !== undefined) cancelAnimationFrame(typewriterRaf);
       window.removeEventListener('littera:insert-text', onInsert);
       window.removeEventListener('littera:goto-line', onGotoLine);
       window.removeEventListener('littera:find', onFind);
@@ -483,23 +500,31 @@ export default function MarkdownEditorPane(props: MarkdownEditorPaneProps) {
     });
   });
 
-  // Update document when switching tabs (fresh EditorState for clean undo) or reloading from disk
+  // Update document when switching tabs (fresh EditorState for clean undo) or external reload
   createEffect(() => {
     if (!view) return;
     const nextPath = props.path;
     const nextContent = props.content;
-    const current = view.state.doc.toString();
     if (nextPath !== lastPath) {
       lastPath = nextPath;
+      lastSyncedValue = nextContent;
       snippetSession = null;
       applyingExternal = true;
       view.setState(EditorState.create({ doc: nextContent, extensions: buildExtensions() }));
       applyingExternal = false;
-    } else if (nextContent !== current) {
+      return;
+    }
+    if (nextContent === lastSyncedValue) return;
+    const current = view.state.doc.toString();
+    lastSyncedValue = nextContent;
+    if (nextContent !== current) {
       snippetSession = null;
       applyingExternal = true;
+      const prevHead = view.state.selection.main.head;
+      const safeHead = Math.max(0, Math.min(prevHead, nextContent.length));
       view.dispatch({
         changes: { from: 0, to: current.length, insert: nextContent },
+        selection: { anchor: safeHead },
       });
       applyingExternal = false;
     }
@@ -531,12 +556,12 @@ export default function MarkdownEditorPane(props: MarkdownEditorPaneProps) {
     view.dispatch({ effects: typstComp.reconfigure(mode === 'typst' ? buildTypstDecorations() : []) });
   });
 
-  // Lint range decorations (re-evaluated on lintIssues, doc content, or tab switch)
+  // Lint range decorations (updates only when lintIssues or active file changes, never synchronously on every keystroke)
   createEffect(() => {
     if (!view) return;
+    const issues = props.lintIssues ?? [];
     void props.path;
-    void props.content;
-    view.dispatch({ effects: lintComp.reconfigure(buildLintDecorations(props.lintIssues ?? [], view.state.doc)) });
+    view.dispatch({ effects: lintComp.reconfigure(buildLintDecorations(issues, view.state.doc)) });
   });
 
   return (
