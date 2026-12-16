@@ -1,0 +1,440 @@
+/*
+ * Inline WYSIWYG Markdown rendering (Zettlr "preview mode") for the CodeMirror
+ * editor. Colors are derived from Littera's theme CSS variables so all
+ * Light/Dark city themes follow automatically.
+ */
+
+/* ── Class-based syntax highlighting ──────────────────────────────────────── */
+
+.l-cm-container .cm-emphasis { font-style: italic; }
+.l-cm-container .cm-strong { font-weight: 700; color: var(--strong); }
+.l-cm-container .cm-strikethrough:not(.cm-code-mark) {
+  text-decoration: line-through;
+  text-decoration-thickness: 2px;
+}
+.l-cm-container .cm-highlight {
+  background: color-mix(in srgb, var(--warn) 32%, transparent);
+  border-radius: 2px;
+}
+.l-cm-container .cm-link { color: var(--accent); text-decoration: none; }
+.l-cm-container .cm-url { color: var(--accent); text-decoration: none; }
+.l-cm-container .cm-code-mark { color: var(--accent); }
+.l-cm-container .cm-link.cm-code-mark { color: inherit; }
+.l-cm-container .cm-code-mark:not(.cm-emphasis, .cm-strong, .cm-list) {
+  font-family: var(--code-font);
+  font-size: inherit;
+  font-style: normal;
+  font-weight: inherit;
+}
+.l-cm-container .cm-quote { color: var(--muted); }
+.l-cm-container .cm-list { color: inherit; }
+.l-cm-container .cm-escape { color: var(--warn); }
+.l-cm-container .cm-hr { color: var(--accent); font-weight: 700; }
+.l-cm-container .cm-content-span { color: inherit; }
+
+.l-cm-container .cm-header-1,
+.l-cm-container .cm-header-2,
+.l-cm-container .cm-header-3,
+.l-cm-container .cm-header-4,
+.l-cm-container .cm-header-5,
+.l-cm-container .cm-header-6 {
+  color: var(--strong);
+  font-weight: 700;
+}
+
+/* Heading line sizing (Zettlr defaults: 2em, 1.8em, 1.5em, 1.3em, 1em, 1em) */
+.l-cm-container .cm-line:has(:not(.cm-quote).cm-header-1) {
+  font-size: 2em;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--strong);
+}
+.l-cm-container .cm-line:has(:not(.cm-quote).cm-header-2) {
+  font-size: 1.8em;
+  font-weight: 700;
+  line-height: 1.28;
+  color: var(--strong);
+}
+.l-cm-container .cm-line:has(:not(.cm-quote).cm-header-3) {
+  font-size: 1.5em;
+  font-weight: 700;
+  line-height: 1.32;
+  color: var(--strong);
+}
+.l-cm-container .cm-line:has(:not(.cm-quote).cm-header-4) {
+  font-size: 1.3em;
+  font-weight: 700;
+  line-height: 1.38;
+  color: var(--strong);
+}
+.l-cm-container .cm-line:has(:not(.cm-quote).cm-header-5),
+.l-cm-container .cm-line:has(:not(.cm-quote).cm-header-6) {
+  font-size: 1em;
+  font-weight: 700;
+  line-height: 1.5;
+  color: var(--strong);
+}
+.l-cm-container .cm-line:has(:not(.cm-quote).cm-header-1) .cm-code-mark,
+.l-cm-container .cm-line:has(:not(.cm-quote).cm-header-2) .cm-code-mark,
+.l-cm-container .cm-line:has(:not(.cm-quote).cm-header-3) .cm-code-mark,
+.l-cm-container .cm-line:has(:not(.cm-quote).cm-header-4) .cm-code-mark,
+.l-cm-container .cm-line:has(:not(.cm-quote).cm-header-5) .cm-code-mark,
+.l-cm-container .cm-line:has(:not(.cm-quote).cm-header-6) .cm-code-mark {
+  font-family: var(--editor-font);
+  font-weight: 700;
+}
+
+/* Code token colors (theme-aware equivalents of Zettlr's solarized palette) */
+.l-cm-container .cm-keyword,
+.l-cm-container .cm-control-keyword,
+.l-cm-container .cm-definition-keyword,
+.l-cm-container .cm-module-keyword,
+.l-cm-container .cm-operator-keyword {
+  color: var(--accent);
+  font-weight: 600;
+}
+.l-cm-container .cm-atom,
+.l-cm-container .cm-string,
+.l-cm-container .cm-character,
+.l-cm-container .cm-regexp,
+.l-cm-container .cm-doc-string,
+.l-cm-container .cm-inserted { color: var(--ok); }
+.l-cm-container .cm-number,
+.l-cm-container .cm-integer,
+.l-cm-container .cm-float,
+.l-cm-container .cm-bool,
+.l-cm-container .cm-null,
+.l-cm-container .cm-unit { color: var(--warn); }
+.l-cm-container .cm-type-name,
+.l-cm-container .cm-class-name,
+.l-cm-container .cm-namespace,
+.l-cm-container .cm-label-name,
+.l-cm-container .cm-property-name,
+.l-cm-container .cm-attribute-name,
+.l-cm-container .cm-tag-name { color: var(--link); }
+.l-cm-container .cm-comment,
+.l-cm-container .cm-line-comment,
+.l-cm-container .cm-block-comment,
+.l-cm-container .cm-doc-comment {
+  color: var(--muted);
+  font-style: italic;
+}
+.l-cm-container .cm-meta { color: var(--muted); }
+.l-cm-container .cm-operator,
+.l-cm-container .cm-punctuation,
+.l-cm-container .cm-brace,
+.l-cm-container .cm-bracket,
+.l-cm-container .cm-paren { color: var(--muted); }
+.l-cm-container .cm-variable-name,
+.l-cm-container .cm-name { color: var(--text); }
+.l-cm-container .cm-attribute-value { color: var(--ok); }
+.l-cm-container .cm-invalid,
+.l-cm-container .cm-deleted { color: var(--err); }
+.l-cm-container .cm-escape { color: var(--warn); }
+
+/* Custom Markdown nodes (raw / cursor-revealed source) */
+.l-cm-container .cm-yaml-frontmatter,
+.l-cm-container .cm-yaml-frontmatter .cm-meta,
+.l-cm-container .cm-yaml-frontmatter .cm-content { color: var(--muted); }
+.l-cm-container .cm-yaml-frontmatter-start,
+.l-cm-container .cm-yaml-frontmatter-end {
+  font-family: var(--code-font);
+  color: var(--accent);
+  font-weight: 700;
+}
+.l-cm-container .cm-yaml-frontmatter-start::after {
+  content: "YAML Frontmatter";
+  display: inline-block;
+  margin-left: 10px;
+  padding: 0 5px;
+  border-radius: 3px;
+  background: var(--accent-soft);
+  color: var(--text);
+  font-family: var(--editor-font);
+  font-size: 60%;
+  font-weight: 400;
+  vertical-align: middle;
+}
+.l-cm-container .cm-admonition-keyword,
+.l-cm-container .cm-admonition-mark { color: var(--accent); }
+.l-cm-container .cm-admonition-title { font-weight: 700; }
+.l-cm-container .cm-zkn-link { color: var(--accent); text-decoration: none; cursor: pointer; }
+.l-cm-container .cm-zkn-link-title { color: var(--accent); }
+.l-cm-container .cm-zkn-link-mark,
+.l-cm-container .cm-zkn-link-pipe,
+.l-cm-container .cm-zkn-tag-mark { color: var(--muted); }
+.l-cm-container .cm-zkn-tag { color: var(--accent); }
+.l-cm-container .footnote,
+.l-cm-container .footnote-ref-label { vertical-align: super; font-size: 0.8em; }
+.l-cm-container .pandoc-attribute { color: var(--muted); font-family: var(--code-font); font-size: 0.92em; }
+.l-cm-container .cm-pandoc-span-mark,
+.l-cm-container .cm-pandoc-div-mark,
+.l-cm-container .cm-pandoc-div-info { color: var(--muted); font-family: var(--code-font); font-size: 0.92em; }
+.l-cm-container .cm-citation-mark,
+.l-cm-container .cm-citation-at-sign,
+.l-cm-container .cm-citation-prefix,
+.l-cm-container .cm-citation-locator,
+.l-cm-container .cm-citation-suffix { color: var(--muted); }
+.l-cm-container .cm-citation-citekey { color: var(--accent); }
+.l-cm-container .cm-citation-suppress-author-flag { color: var(--err); }
+.l-cm-container .cm-highlight-mark { color: var(--muted); }
+
+/* Persistent marks + code backgrounds */
+.l-cm-container .code { font-family: var(--code-font); color: var(--text); }
+.l-cm-container .cm-monospace { color: var(--text); }
+.l-cm-container .cm-superscript,
+.l-cm-container .cm-subscript { font-size: 0.8em; }
+.l-cm-container .cm-superscript { vertical-align: super; }
+.l-cm-container .cm-subscript { vertical-align: sub; }
+.l-cm-container .code-block-line-background { background: var(--panel); }
+.l-cm-container .code-block-line-background.top { border-top-left-radius: 4px; border-top-right-radius: 4px; }
+.l-cm-container .code-block-line-background.bottom { border-bottom-left-radius: 4px; border-bottom-right-radius: 4px; }
+.l-cm-container .inline-code-background { background: var(--panel); border-radius: 3px; padding: 0 2px; }
+
+/* ── Editor widgets ───────────────────────────────────────────────────────── */
+
+.l-cm-container .cm-editor input[type="checkbox"] {
+  transform: scale(1.2);
+  margin: 0.2em;
+  min-width: auto;
+  vertical-align: middle;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.l-cm-container .rendered-bullet { color: var(--muted); }
+
+/* Blockquotes */
+.l-cm-container blockquote-wrapper.blockquote-wrapper,
+.l-cm-container .blockquote-wrapper {
+  display: block;
+  border-left: solid 0.25em var(--accent);
+  padding-left: 0.5em;
+  margin-left: 0.25em;
+}
+.l-cm-container .blockquote-wrapper .cm-line { opacity: 0.72; }
+
+/* Admonitions / callouts */
+.l-cm-container admonition-wrapper.admonition-wrapper,
+.l-cm-container .admonition-wrapper {
+  display: block;
+  border-radius: 8px;
+  padding: 0.5em;
+  margin: 0.35em 0 0.35em 0.25em;
+  border: 1px solid transparent;
+  color: var(--text);
+}
+.l-cm-container .admonition-wrapper.note {
+  background: color-mix(in srgb, var(--muted) 16%, transparent);
+  border-color: color-mix(in srgb, var(--muted) 50%, transparent);
+}
+.l-cm-container .admonition-wrapper.tip {
+  background: color-mix(in srgb, var(--ok) 16%, transparent);
+  border-color: color-mix(in srgb, var(--ok) 55%, transparent);
+}
+.l-cm-container .admonition-wrapper.important {
+  background: color-mix(in srgb, #b45ab4 18%, transparent);
+  border-color: color-mix(in srgb, #b45ab4 60%, transparent);
+}
+.l-cm-container .admonition-wrapper.warning {
+  background: color-mix(in srgb, var(--warn) 18%, transparent);
+  border-color: color-mix(in srgb, var(--warn) 60%, transparent);
+}
+.l-cm-container .admonition-wrapper.caution {
+  background: color-mix(in srgb, var(--err) 16%, transparent);
+  border-color: color-mix(in srgb, var(--err) 55%, transparent);
+}
+.l-cm-container .admonition-wrapper .cm-line { padding-left: 0; text-indent: 0; }
+.l-cm-container .cm-admonition-title { font-weight: 700; }
+
+/* Raw-mode admonition coloring */
+.l-cm-container .note > .cm-admonition-mark,
+.l-cm-container .note > .cm-admonition-keyword { color: var(--muted); }
+.l-cm-container .tip > .cm-admonition-mark,
+.l-cm-container .tip > .cm-admonition-keyword { color: var(--ok); }
+.l-cm-container .important > .cm-admonition-mark,
+.l-cm-container .important > .cm-admonition-keyword { color: #b45ab4; }
+.l-cm-container .warning > .cm-admonition-mark,
+.l-cm-container .warning > .cm-admonition-keyword { color: var(--warn); }
+.l-cm-container .caution > .cm-admonition-mark,
+.l-cm-container .caution > .cm-admonition-keyword { color: var(--err); }
+
+/* Math */
+.l-cm-container .preview-math {
+  cursor: pointer;
+  user-select: none;
+}
+.l-cm-container .preview-math-display { display: block; margin: 0.4em 0; overflow-x: auto; overflow-y: hidden; }
+.l-cm-container .preview-math .katex {
+  font-size: 1.1em;
+  display: inline-block;
+  user-select: none;
+}
+.l-cm-container .preview-math .katex-display,
+.l-cm-container .preview-math .katex-display > .katex > .katex-html { width: 100%; }
+.l-cm-container .preview-math-display .katex-display { margin: 0.5em 0; }
+.l-cm-container .preview-math.error { color: var(--err); font-family: var(--code-font); font-size: 0.92em; }
+
+/* Mermaid */
+.l-cm-container .mermaid-chart {
+  display: block;
+  margin: 0.75em 0;
+  text-align: center;
+  overflow-x: auto;
+  line-height: normal;
+  cursor: pointer;
+}
+.l-cm-container .mermaid-chart svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+.l-cm-container .mermaid-chart.error {
+  text-align: left;
+  color: var(--err);
+  font-family: var(--code-font);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  cursor: text;
+}
+
+/* Images */
+.l-cm-container figure.image-preview {
+  position: relative;
+  display: inline-block;
+  text-align: center;
+  cursor: default;
+  text-indent: 0;
+  overflow: hidden;
+  vertical-align: bottom;
+  max-width: 100%;
+}
+.l-cm-container figure.image-preview img {
+  display: block;
+  position: relative;
+  max-width: 100%;
+  height: auto;
+}
+.l-cm-container figure.image-preview :not(img) { opacity: 0; }
+.l-cm-container figure.image-preview:hover :not(img),
+.l-cm-container figure.image-preview:focus-within :not(img) { opacity: 1; }
+.l-cm-container figure.image-preview .image-size-info,
+.l-cm-container figure.image-preview figcaption,
+.l-cm-container figure.image-preview .open-externally-button {
+  position: absolute;
+  transition: 0.2s opacity ease;
+  background-color: rgba(0, 0, 0, 0.72);
+  color: #ffffff;
+  font-size: 12px;
+  line-height: 1.25;
+  border-radius: 6px;
+  padding: 8px 10px;
+  text-indent: 0;
+}
+.l-cm-container figure.image-preview .image-size-info { top: 10px; left: 10px; }
+.l-cm-container figure.image-preview .open-externally-button {
+  top: 10px;
+  right: 10px;
+  cursor: pointer;
+}
+.l-cm-container figure.image-preview figcaption {
+  bottom: 10px;
+  left: 10px;
+  right: 10px;
+  cursor: text;
+  caret-color: rgb(255, 255, 255);
+}
+.l-cm-container figure.image-preview figcaption:focus { outline: 1px solid rgba(255, 255, 255, 0.6); }
+.l-cm-container figure.image-preview.image-error {
+  outline: 1px dashed var(--err);
+  border-radius: 4px;
+  padding: 8px 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.l-cm-container figure.image-preview.image-error .image-error-text {
+  opacity: 1;
+  position: static;
+  display: block;
+}
+
+/* Citation chips */
+.l-cm-container .citeproc-citation {
+  background: var(--accent-soft);
+  border-radius: 3px;
+  padding: 0 3px;
+  color: var(--text);
+  cursor: pointer;
+}
+.l-cm-container .citeproc-citation.error { color: var(--err); }
+
+/* Tables */
+.l-cm-container .cm-table-widget-wrapper {
+  max-width: fit-content;
+  padding: 8px 0;
+  margin: 0;
+  overflow-x: auto;
+  cursor: pointer;
+}
+.l-cm-container .cm-table-widget {
+  border-collapse: collapse;
+  font-size: 0.95em;
+}
+.l-cm-container .cm-table-widget th,
+.l-cm-container .cm-table-widget td {
+  border: 1px solid var(--border);
+  padding: 4px 10px;
+  min-width: 72px;
+  text-align: left;
+}
+.l-cm-container .cm-table-widget th {
+  background: var(--panel);
+  color: var(--strong);
+  font-weight: 600;
+}
+
+/* Horizontal rules */
+.l-cm-container .cm-content hr.cm-hr-widget {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 0.6em 0;
+}
+
+/* Pandoc spans / divs */
+.l-cm-container pandoc-div-wrapper { display: block !important; }
+.l-cm-container pandoc-div-mark-wrapper {
+  display: block;
+  font-family: var(--code-font);
+  font-size: 0.92em;
+  color: var(--muted);
+}
+.l-cm-container .mark .cm-pandoc-span {
+  background: color-mix(in srgb, var(--warn) 32%, transparent);
+}
+.l-cm-container .underline .cm-pandoc-span { text-decoration: underline; }
+.l-cm-container .smallcaps .cm-pandoc-span { font-variant-caps: small-caps; }
+
+/* Safe iframe placeholder */
+.l-cm-container .iframe-wrapper {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  text-align: center;
+  font-size: 12.5px;
+}
+.l-cm-container .iframe-wrapper p { margin: 0; }
+.l-cm-container .iframe-wrapper iframe {
+  display: inline-block;
+  border: none;
+  width: 480px;
+  height: 270px;
+  max-width: 100%;
+  margin: 0 auto;
+}

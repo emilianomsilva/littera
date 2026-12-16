@@ -1,0 +1,366 @@
+/* Table editor modal (TableEditorModal.tsx) */
+
+.l-table-editor-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 140;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(0, 0, 0, 0.44);
+}
+
+.l-table-editor-dialog {
+  width: min(1000px, 94vw);
+  max-height: min(88vh, 860px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.4);
+  outline: none;
+}
+
+.l-table-editor-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.l-table-editor-heading {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.l-table-editor-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--strong);
+}
+
+.l-table-editor-hint {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.l-table-editor-icon-btn {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.l-table-editor-icon-btn:hover {
+  background: var(--row-hover);
+  color: var(--strong);
+}
+
+.l-table-editor-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  overflow: hidden;
+}
+
+.l-table-editor-scroll {
+  flex: 1;
+  min-height: 160px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--editor);
+}
+
+.l-table-editor-grid {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: max-content;
+  min-width: 100%;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.l-table-editor-grid th,
+.l-table-editor-grid td {
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  padding: 6px;
+  vertical-align: top;
+  text-align: left;
+}
+
+.l-table-editor-grid tr > :last-child {
+  border-right: none;
+}
+
+.l-table-editor-grid tbody tr:last-child > th,
+.l-table-editor-grid tbody tr:last-child > td {
+  border-bottom: none;
+}
+
+.l-table-editor-grid thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--panel);
+}
+
+.l-table-editor-corner {
+  position: sticky;
+  left: 0;
+  top: 0;
+  z-index: 3;
+  min-width: 78px;
+  width: 78px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: middle !important;
+  background: var(--panel);
+}
+
+.l-table-editor-col-head {
+  min-width: 190px;
+  width: 190px;
+  background: var(--panel);
+}
+
+.l-table-editor-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--editor);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+
+.l-table-editor-input::placeholder {
+  color: var(--muted);
+  opacity: 0.7;
+}
+
+.l-table-editor-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.l-table-editor-header-input {
+  font-weight: 600;
+  color: var(--strong);
+}
+
+.l-table-editor-input.align-center {
+  text-align: center;
+}
+
+.l-table-editor-input.align-right {
+  text-align: right;
+}
+
+.l-table-editor-col-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.l-table-editor-align {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--editor);
+}
+
+.l-table-editor-align .l-table-editor-tool {
+  width: 23px;
+  height: 23px;
+  border: none;
+  border-radius: 0;
+}
+
+.l-table-editor-align .l-table-editor-tool + .l-table-editor-tool {
+  border-left: 1px solid var(--border);
+}
+
+.l-table-editor-col-move {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.l-table-editor-tool {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.l-table-editor-tool:hover:not(:disabled) {
+  background: var(--row-hover);
+  color: var(--strong);
+}
+
+.l-table-editor-tool.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.l-table-editor-tool.danger:hover:not(:disabled) {
+  color: var(--err);
+}
+
+.l-table-editor-tool:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.l-table-editor-add-col-head {
+  min-width: 88px;
+  width: 88px;
+  background: var(--panel);
+  vertical-align: middle !important;
+}
+
+.l-table-editor-add-col-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px dashed var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.l-table-editor-add-col-btn:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.l-table-editor-row-head {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  min-width: 78px;
+  width: 78px;
+  background: var(--panel);
+}
+
+.l-table-editor-row-num {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.l-table-editor-row-tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.l-table-editor-cell {
+  padding: 6px;
+}
+
+.l-table-editor-row-tail {
+  padding: 6px;
+  min-width: 88px;
+}
+
+.l-table-editor-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.l-table-editor-add-row {
+  align-self: flex-start;
+}
+
+.l-table-editor-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.l-table-editor-footer-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.l-table-editor-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.l-table-editor-tool:focus-visible,
+.l-table-editor-icon-btn:focus-visible,
+.l-table-editor-add-col-btn:focus-visible,
+.l-table-editor-dialog .l-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (max-width: 640px) {
+  .l-table-editor-backdrop {
+    padding: 8px;
+  }
+
+  .l-table-editor-dialog {
+    width: 100%;
+    max-height: 96vh;
+  }
+
+  .l-table-editor-footer {
+    flex-wrap: wrap;
+  }
+}

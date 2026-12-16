@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Name=Littera
+Comment=IDE for Typst and Markdown
+# The Exec line includes %u to pass the URL to the application
+Exec=/usr/local/bin/littera %u
+Terminal=false
+Type=Application
+Icon=littera
+Categories=Utility;
+StartupWMClass=littera
+
+ 

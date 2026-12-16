@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="linear-gradient-1" x1="226.462" y1="156.457" x2="792.212" y2="873.969" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fafaf9"/>
+      <stop offset="1" stop-color="#e7e5e4"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-2" x1="300.308" y1="303.028" x2="715.58" y2="721.477" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#00add8"/>
+      <stop offset="1" stop-color="#0284c7"/>
+    </linearGradient>
+  </defs>
+  <title>littera.svg</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <path d="M231.385 5 L792.615 5 C920.406 5 1024 107.808 1024 234.628 L1024 791.598 C1024 918.418 920.406 1021.226 792.615 1021.226 L231.385 1021.226 C103.594 1021.226 0 918.418 0 791.598 L0 234.628 C0 107.808 103.594 5 231.385 5 Z" fill="#29abe2" stroke="#292524" stroke-width="4"/>
+    <path d="M342.154 144.243 L750.769 144.243 C780.678 144.243 804.923 168.304 804.923 197.985 L804.923 737.855 C804.923 767.537 780.678 791.598 750.769 791.598 L342.154 791.598 C312.245 791.598 288 767.537 288 737.855 L288 197.985 C288 168.304 312.245 144.243 342.154 144.243 Z" fill="#333333" stroke="#44403c" stroke-width="4"/>
+    <path d="M219.077 246.842 C219.077 217.16 243.322 193.1 273.231 193.1 L588.308 193.1 L736 339.671 L736 803.812 C736 833.494 711.755 857.555 681.846 857.555 L273.231 857.555 C243.322 857.555 219.077 833.494 219.077 803.812 Z" fill="url(#linear-gradient-1)"/>
+    <path d="M588.308 193.1 L736 339.671 L642.462 339.671 C612.553 339.671 588.308 315.61 588.308 285.928 Z" fill="#d6d3d1"/>
+    <line x1="347.077" y1="437.385" x2="556.308" y2="547.313" fill="none" stroke="url(#linear-gradient-2)" stroke-width="24" stroke-linecap="round"/>
+    <line x1="556.308" y1="547.313" x2="388.923" y2="688.998" fill="none" stroke="url(#linear-gradient-2)" stroke-width="24" stroke-linecap="round"/>
+    <ellipse cx="347.077" cy="437.385" rx="36.923" ry="36.643" fill="#00add8"/>
+    <ellipse cx="556.308" cy="547.313" rx="44.308" ry="43.971" fill="#1c1917" stroke="#00add8" stroke-width="18"/>
+    <ellipse cx="388.923" cy="688.998" rx="36.923" ry="36.643" fill="#0284c7"/>
+  </g>
+</svg>
