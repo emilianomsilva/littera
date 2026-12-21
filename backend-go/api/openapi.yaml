@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: littera-go
-  version: 0.1.1
+  version: 0.1.0
   description: Go sidecar unificado (HTTP + sidecar). Substitui src-tauri Rust.
 servers:
   - url: http://127.0.0.1:{port}/v1

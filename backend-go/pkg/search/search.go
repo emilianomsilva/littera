@@ -15,19 +15,19 @@ import (
 )
 
 type SearchMatch struct {
-	Path      string `json:"path"`
-	Name      string `json:"name"`
-	LineNumber int   `json:"lineNumber"`
-	LineText  string `json:"lineText"`
-	CharStart int    `json:"charStart"`
-	CharLen   int    `json:"charLen"`
+	Path       string `json:"path"`
+	Name       string `json:"name"`
+	LineNumber int    `json:"lineNumber"`
+	LineText   string `json:"lineText"`
+	CharStart  int    `json:"charStart"`
+	CharLen    int    `json:"charLen"`
 }
 
 type SearchResponse struct {
-	Matches      []SearchMatch `json:"matches"`
-	FilesSearched int          `json:"filesSearched"`
-	Truncated    bool         `json:"truncated"`
-	ElapsedMs    int64        `json:"elapsedMs"`
+	Matches       []SearchMatch `json:"matches"`
+	FilesSearched int           `json:"filesSearched"`
+	Truncated     bool          `json:"truncated"`
+	ElapsedMs     int64         `json:"elapsedMs"`
 }
 
 type FileListEntry struct {
@@ -71,10 +71,9 @@ type TagCount struct {
 
 // ExtractTags collects #tags across workspace notes (bounded, skips code fences).
 func ExtractTags(root string) []TagCount {
-	counts := map[string]int{}
+	var files []string
 	stack := []string{root}
 	visited := 0
-	files := 0
 walk:
 	for len(stack) > 0 {
 		dir := stack[len(stack)-1]
@@ -85,7 +84,7 @@ walk:
 		}
 		for _, e := range entries {
 			visited++
-			if visited > 100000 || files >= 10000 {
+			if visited > 100000 || len(files) >= 10000 {
 				break walk
 			}
 			name := e.Name()
@@ -104,54 +103,62 @@ walk:
 			if (!paths.IsNotePath(p) && !paths.IsTypstPath(p)) || info.Size() > 5*1024*1024 {
 				continue
 			}
-			data, err := os.ReadFile(p)
-			if err != nil {
+			files = append(files, p)
+		}
+	}
+	return ExtractTagsFromFiles(files)
+}
+
+// ExtractTagsFromFiles parses an already-collected list of note paths.
+func ExtractTagsFromFiles(files []string) []TagCount {
+	counts := map[string]int{}
+	for _, p := range files {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		seenInFile := map[string]bool{}
+		inFence := false
+		for _, line := range strings.Split(string(data), "\n") {
+			tr := strings.TrimSpace(line)
+			if strings.HasPrefix(tr, "```") || strings.HasPrefix(tr, "~~~") {
+				inFence = !inFence
 				continue
 			}
-			files++
-			seenInFile := map[string]bool{}
-			inFence := false
-			for _, line := range strings.Split(string(data), "\n") {
-				tr := strings.TrimSpace(line)
-				if strings.HasPrefix(tr, "```") || strings.HasPrefix(tr, "~~~") {
-					inFence = !inFence
+			if inFence {
+				continue
+			}
+			for i := 0; i < len(line); i++ {
+				if line[i] != '#' {
 					continue
 				}
-				if inFence {
+				if i > 0 && isWordChar(rune(line[i-1])) {
 					continue
 				}
-				for i := 0; i < len(line); i++ {
-					if line[i] != '#' {
-						continue
+				j := i + 1
+				for j < len(line) {
+					r, sz := utf8.DecodeRuneInString(line[j:])
+					if sz == 0 || !(isWordChar(r) || r == '/') {
+						break
 					}
-					if i > 0 && isWordChar(rune(line[i-1])) {
-						continue
-					}
-					j := i + 1
-					for j < len(line) {
-						r, sz := utf8.DecodeRuneInString(line[j:])
-						if sz == 0 || !(isWordChar(r) || r == '/') {
+					j += sz
+				}
+				if j > i+1 {
+					tag := "#" + strings.ToLower(line[i+1:j])
+					// skip hex color literals like #fff or #123456 or pure numbers
+					isNum := true
+					for _, c := range tag[1:] {
+						if c < '0' || c > '9' {
+							isNum = false
 							break
 						}
-						j += sz
 					}
-					if j > i+1 {
-						tag := "#" + strings.ToLower(line[i+1:j])
-						// skip hex color literals like #fff or #123456 or pure numbers
-						isNum := true
-						for _, c := range tag[1:] {
-							if c < '0' || c > '9' {
-								isNum = false
-								break
-							}
-						}
-						if !isNum && !seenInFile[tag] {
-							seenInFile[tag] = true
-							counts[tag]++
-						}
+					if !isNum && !seenInFile[tag] {
+						seenInFile[tag] = true
+						counts[tag]++
 					}
-					i = j - 1
 				}
+				i = j - 1
 			}
 		}
 	}
@@ -226,7 +233,7 @@ func FileHasTag(text, tag string) bool {
 
 type CancelFlag struct{ v atomic.Bool }
 
-func (c *CancelFlag) Cancel() { c.v.Store(true) }
+func (c *CancelFlag) Cancel()     { c.v.Store(true) }
 func (c *CancelFlag) IsSet() bool { return c.v.Load() }
 
 func Search(root, query string, caseSensitive bool, pattern *regexp.Regexp, dirFilter, tagFilter string, cancel *CancelFlag) SearchResponse {
@@ -368,7 +375,16 @@ func isBibLike(p string) bool {
 }
 
 func ListMarkdownFiles(root string) FileListResponse {
+	res, _ := ScanWorkspaceFiles(root)
+	return res
+}
+
+// ScanWorkspaceFiles walks a workspace once and returns both the UI file list
+// and the note paths used by tag extraction. This avoids separate recursive
+// scans when both lists/tags are requested together.
+func ScanWorkspaceFiles(root string) (FileListResponse, []string) {
 	res := FileListResponse{Files: []FileListEntry{}}
+	var notePaths []string
 	var stack []string
 	stack = append(stack, root)
 	visited := 0
@@ -403,10 +419,13 @@ walk:
 				continue
 			}
 			res.Files = append(res.Files, FileListEntry{Name: name, Path: p})
+			if (paths.IsNotePath(p) || paths.IsTypstPath(p)) && info.Size() <= 5*1024*1024 {
+				notePaths = append(notePaths, p)
+			}
 		}
 	}
 	sort.Slice(res.Files, func(i, j int) bool { return res.Files[i].Path < res.Files[j].Path })
-	return res
+	return res, notePaths
 }
 
 func noteStem(fileName string) string {

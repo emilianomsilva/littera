@@ -29,6 +29,35 @@
    - Context-aware Ribbon (`File | Home | Insert | History | Review | View`) adapting to `.typ` vs `.md`.
    - Inline **WYSIWYG Markdown editor** (Zettlr-style Preview/Raw modes: hidden markup with cursor-adjacent reveal, task checkboxes, images, KaTeX math, Mermaid, tables, admonitions, citations, wikilinks, Pandoc spans/divs).
    - 14 WCAG-verified Light/Dark themes (Light Blue default), split Editor + Unified Viewer, Reading Mode, Zen Mode (`F10`), Typewriter (`F8`), Focus Sentence (`F7`), Command Palette (`Ctrl+K`), Inspector (`TOC`, `Backlinks`, `Graph`, `Writing`), and persistent bottom Terminal/Diagnostics/Output drawer.
+   - Lazy-loading workspace tree with targeted refreshes, drag-and-drop custom file ordering, inline tab rename, and double-click blank-note creation.
+
+---
+
+## Installation (Linux)
+
+One-line install/update from the repository's [`scripts/install.sh`](scripts/install.sh):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/emilianomsilva/littera/main/scripts/install.sh | bash
+```
+
+For a per-user installation without `sudo`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/emilianomsilva/littera/main/scripts/install.sh | bash -s -- --user
+```
+
+The installer builds the current source and either **updates the existing Littera installation in place** (system or user) or performs a clean install when none is found. Sessions, workspaces, and preferences are preserved. It does not run the build as root.
+
+From a local checkout:
+
+```bash
+git clone https://github.com/emilianomsilva/littera.git
+cd littera
+./scripts/install.sh --user
+```
+
+Requirements for building from source: Linux, Go 1.26+, Node.js/npm, Git, a C compiler, and the GTK4/WebKitGTK 6.0 development packages. See [`docs/installation.md`](docs/installation.md) for options, prerequisites, update behavior, and uninstall instructions.
 
 ---
 
@@ -57,6 +86,9 @@ littera/
 ├── frontend/
 │   ├── src/                # SolidJS components, themes, API client
 │   └── bindings/           # Generated Wails v3 TypeScript bindings
+├── scripts/
+│   ├── install.sh          # Build + install/update (local checkout or curl)
+│   └── verify.sh           # Local verification gate
 └── build/                  # Wails v3 packaging configs (Linux, Windows, macOS)
 ```
 

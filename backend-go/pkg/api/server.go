@@ -142,7 +142,7 @@ func (s *Server) Routes(mux *http.ServeMux, token string) {
 		}
 	}
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, map[string]string{"status": "ok"}) })
-	mux.HandleFunc("/version", auth(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, map[string]string{"version": "0.1.1"}) }))
+	mux.HandleFunc("/version", auth(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, map[string]string{"version": "0.1.0"}) }))
 
 	mux.HandleFunc("/v1/bootstrap", auth(s.handleBootstrap))
 	mux.HandleFunc("/v1/recovery/acknowledge", auth(s.handleAcknowledgeRecovery))

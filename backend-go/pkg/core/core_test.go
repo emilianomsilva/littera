@@ -3,6 +3,7 @@ package core
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"littera-go/pkg/store"
@@ -33,6 +34,66 @@ func TestWorkspaceCloseRevokesAuthorizationAndClearsPrimary(t *testing.T) {
 	boot := svc.Bootstrap("main")
 	if len(boot.Workspaces) != 0 || boot.Workspace != nil {
 		t.Fatalf("expected empty workspaces after close, got %+v", boot)
+	}
+}
+
+func TestConcurrentDerivedScansShareResults(t *testing.T) {
+	dir := t.TempDir()
+	ws := filepath.Join(dir, "ws")
+	if err := os.MkdirAll(filepath.Join(ws, "chapters"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "a.md"), []byte("# A\n\n#alpha #shared\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "chapters", "b.md"), []byte("# B\n\n#beta #shared\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "refs.bib"), []byte("@article{key1, title={T}}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	st := store.Load(filepath.Join(dir, "session.json"))
+	svc := NewService(st)
+	defer svc.Shutdown()
+	if _, err := svc.WorkspaceOpen(ws, "main"); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			files, err := svc.FilesList(ws)
+			if err != nil || len(files.Files) < 2 {
+				errs <- err
+				t.Errorf("FilesList: files=%d err=%v", len(files.Files), err)
+			}
+			tags, err := svc.TagsList(ws)
+			if err != nil || len(tags) < 3 {
+				errs <- err
+				t.Errorf("TagsList: tags=%d err=%v", len(tags), err)
+			}
+			keys, err := svc.BibKeys(ws)
+			if err != nil || len(keys) != 1 {
+				errs <- err
+				t.Errorf("BibKeys: keys=%v err=%v", keys, err)
+			}
+			bibs, err := svc.BibFiles(ws)
+			if err != nil || len(bibs) != 1 {
+				errs <- err
+				t.Errorf("BibFiles: files=%v err=%v", bibs, err)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

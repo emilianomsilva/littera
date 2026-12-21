@@ -52,6 +52,81 @@ func TestCreateRenameWriteRoundtrip(t *testing.T) {
 	}
 }
 
+func TestListWorkspaceIsShallow(t *testing.T) {
+	dir := t.TempDir()
+	st := store.Load(filepath.Join(dir, "session.json"))
+	if _, err := OpenWorkspace(st, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "chapters"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "chapters", "draft"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "root.md"), []byte("# Root"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "chapters", "one.md"), []byte("# One"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "chapters", "draft", "two.md"), []byte("# Two"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	rootEntries, err := ListWorkspace(st, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]bool{}
+	for _, e := range rootEntries {
+		names[e.Name] = true
+	}
+	if !names["chapters"] || !names["root.md"] || names["one.md"] || names["two.md"] {
+		t.Fatalf("expected shallow root listing, got %+v", rootEntries)
+	}
+
+	childEntries, err := ListWorkspace(st, filepath.Join(dir, "chapters"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	childNames := map[string]bool{}
+	for _, e := range childEntries {
+		childNames[e.Name] = true
+	}
+	if !childNames["one.md"] || !childNames["draft"] || childNames["root.md"] {
+		t.Fatalf("expected shallow child listing, got %+v", childEntries)
+	}
+}
+
+func TestWorkspaceOrderMetadataStaysHidden(t *testing.T) {
+	dir := t.TempDir()
+	st := store.Load(filepath.Join(dir, "session.json"))
+	if _, err := OpenWorkspace(st, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "note.md"), []byte("# Note"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	meta := filepath.Join(dir, ".littera-workspace.json")
+	if _, err := WriteFile(st, meta, `{"version":1,"order":{}}`, nil); err != nil {
+		t.Fatalf("write metadata: %v", err)
+	}
+	entries, err := ListWorkspace(st, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name == ".littera-workspace.json" {
+			t.Fatalf("metadata must not appear in workspace listing: %+v", entries)
+		}
+	}
+	got, err := ReadFile(st, meta)
+	if err != nil || got == "" {
+		t.Fatalf("read metadata: %v %q", err, got)
+	}
+}
+
 func TestDeleteEntryRejectsOpenDoc(t *testing.T) {
 	dir := t.TempDir()
 	st := store.Load(filepath.Join(dir, "session.json"))

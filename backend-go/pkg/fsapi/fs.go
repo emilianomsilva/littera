@@ -93,6 +93,11 @@ func OpenWorkspace(st *store.Store, path string) ([]FileEntry, error) {
 	return ListWorkspace(st, cp)
 }
 
+// ListWorkspace returns only the immediate children of path. The file tree
+// requests subdirectories lazily when they are expanded, which keeps opening a
+// workspace O(entries in the root) instead of recursively walking the whole
+// tree on every refresh. Callers must know the directory is authorized (for
+// example an opened workspace root or one of its descendants).
 func ListWorkspace(st *store.Store, path string) ([]FileEntry, error) {
 	root, err := st.Authorized(path)
 	if err != nil {
@@ -101,28 +106,17 @@ func ListWorkspace(st *store.Store, path string) ([]FileEntry, error) {
 	if !isDir(root) {
 		return nil, apperr.New("invalid_path", "Folder does not exist")
 	}
-	var out []FileEntry
-	if err := walkShallow(root, root, &out, 5); err != nil {
+	entries, err := os.ReadDir(root)
+	if err != nil {
 		return nil, apperr.New("io", err.Error())
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
-	return out, nil
-}
-
-func walkShallow(root, cur string, out *[]FileEntry, depth int) error {
-	if depth == 0 {
-		return nil
-	}
-	entries, err := os.ReadDir(cur)
-	if err != nil {
-		return err
-	}
+	out := make([]FileEntry, 0, len(entries))
 	for _, e := range entries {
 		name := e.Name()
 		if strings.HasPrefix(name, ".") || ignoredDirs[name] {
 			continue
 		}
-		full := filepath.Join(cur, name)
+		full := filepath.Join(root, name)
 		// never follow symlinks
 		if info, err := e.Info(); err == nil && info.Mode()&os.ModeSymlink != 0 {
 			continue
@@ -130,12 +124,10 @@ func walkShallow(root, cur string, out *[]FileEntry, depth int) error {
 		if !allowedExt(full) {
 			continue
 		}
-		*out = append(*out, entryFor(full, full))
-		if isDir(full) {
-			_ = walkShallow(root, full, out, depth-1)
-		}
+		out = append(out, entryFor(full, full))
 	}
-	return nil
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
 }
 
 func ReadFile(st *store.Store, path string) (string, error) {
@@ -203,6 +195,7 @@ func CreateFile(st *store.Store, path string, isDirFlag bool) error {
 	if _, err := os.Lstat(target); err == nil {
 		return apperr.New("exists", "Already exists")
 	}
+	paths.MarkSelfWrite(target)
 	if isDirFlag {
 		if err := os.Mkdir(target, 0755); err != nil {
 			if os.IsExist(err) {
@@ -234,6 +227,7 @@ func DeleteEntry(st *store.Store, path string, docs []store.Document) error {
 			return apperr.New("busy", "Close documents in this file or folder before deleting it")
 		}
 	}
+	paths.MarkSelfWrite(cp)
 	if err := moveToTrash(cp); err != nil {
 		return apperr.New("trash", err.Error())
 	}
@@ -365,6 +359,8 @@ func RenameEntry(st *store.Store, oldPath, newPath string) error {
 	if _, err := os.Lstat(to); err == nil {
 		return apperr.New("exists", "Destination already exists")
 	}
+	paths.MarkSelfWrite(from)
+	paths.MarkSelfWrite(to)
 	if err := os.Rename(from, to); err != nil {
 		if cerr := copyEntry(from, to); cerr != nil {
 			_ = os.RemoveAll(to)

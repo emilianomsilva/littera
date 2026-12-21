@@ -26,6 +26,12 @@ var (
 	selfWrites  = map[string]time.Time{}
 )
 
+// MarkSelfWrite records an app-initiated create/rename/delete so the watcher
+// does not echo it back to the UI as an external filesystem change.
+func MarkSelfWrite(path string) {
+	markSelfWrite(path)
+}
+
 func markSelfWrite(path string) {
 	clean := filepath.Clean(path)
 	now := time.Now()
@@ -75,8 +81,8 @@ func HasRecentSelfWriteUnder(root string) bool {
 }
 
 var (
-	MDExtensions      = []string{".md", ".markdown", ".mdown", ".mkdn", ".mdwn", ".mdtxt", ".mdtext"}
-	TypExtensions     = []string{".typ"}
+	MDExtensions       = []string{".md", ".markdown", ".mdown", ".mkdn", ".mdwn", ".mdtxt", ".mdtext"}
+	TypExtensions      = []string{".typ"}
 	OpenableExtensions = []string{".md", ".markdown", ".mdown", ".mkdn", ".mdwn", ".mdtxt", ".mdtext", ".typ"}
 )
 

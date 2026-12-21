@@ -124,8 +124,15 @@ type typstJob struct {
 	cancel context.CancelFunc
 }
 
+type scanFlight struct {
+	done  chan struct{}
+	value any
+}
+
 type Service struct {
 	mu            sync.Mutex
+	scanMu        sync.Mutex
+	scanFlights   map[string]*scanFlight
 	Store         *store.Store
 	Pty           *pty.Manager
 	Watcher       *watch.Hub
@@ -753,17 +760,58 @@ func (s *Service) InvalidateAnalysis() {
 	}
 }
 
+// cachedCompute returns a cached derived value or computes it once even when
+// several requests for the same key arrive concurrently (no duplicate scans).
+func (s *Service) cachedCompute(key string, compute func() any) any {
+	if v, ok := s.analysis.get(key); ok {
+		return v
+	}
+	s.scanMu.Lock()
+	if s.scanFlights == nil {
+		s.scanFlights = map[string]*scanFlight{}
+	}
+	if flight, ok := s.scanFlights[key]; ok {
+		s.scanMu.Unlock()
+		<-flight.done
+		return flight.value
+	}
+	flight := &scanFlight{done: make(chan struct{})}
+	s.scanFlights[key] = flight
+	s.scanMu.Unlock()
+
+	value := compute()
+	s.analysis.set(key, value)
+
+	s.scanMu.Lock()
+	flight.value = value
+	delete(s.scanFlights, key)
+	close(flight.done)
+	s.scanMu.Unlock()
+	return value
+}
+
+// workspaceFileScan returns the file listing and note paths for root from one
+// recursive directory walk, shared by FilesList and TagsList.
+func (s *Service) workspaceFileScan(root string) (search.FileListResponse, []string) {
+	hit := s.cachedCompute("filescan:"+root, func() any {
+		files, notePaths := search.ScanWorkspaceFiles(root)
+		s.analysis.set("files:"+root, files)
+		return workspaceFileScanResult{files: files, notePaths: notePaths}
+	}).(workspaceFileScanResult)
+	return hit.files, hit.notePaths
+}
+
+type workspaceFileScanResult struct {
+	files     search.FileListResponse
+	notePaths []string
+}
+
 func (s *Service) FilesList(root string) (search.FileListResponse, error) {
 	r, err := s.Store.Authorized(root)
 	if err != nil {
 		return search.FileListResponse{}, err
 	}
-	key := "files:" + r
-	if v, ok := s.analysis.get(key); ok {
-		return v.(search.FileListResponse), nil
-	}
-	res := search.ListMarkdownFiles(r)
-	s.analysis.set(key, res)
+	res, _ := s.workspaceFileScan(r)
 	return res, nil
 }
 
@@ -772,12 +820,10 @@ func (s *Service) TagsList(root string) ([]search.TagCount, error) {
 	if err != nil {
 		return nil, err
 	}
-	key := "tags:" + r
-	if v, ok := s.analysis.get(key); ok {
-		return v.([]search.TagCount), nil
-	}
-	res := search.ExtractTags(r)
-	s.analysis.set(key, res)
+	res := s.cachedCompute("tags:"+r, func() any {
+		_, notePaths := s.workspaceFileScan(r)
+		return search.ExtractTagsFromFiles(notePaths)
+	}).([]search.TagCount)
 	return res, nil
 }
 
@@ -1395,29 +1441,41 @@ func (s *Service) Readability(text string) proofing.Readability {
 	return proofing.ReadabilityScores(text)
 }
 
+type bibLibraryScan struct {
+	entries   []bib.Entry
+	files     []string
+	truncated bool
+}
+
+// bibLibrary caches one recursive bibliography walk for BibKeys and BibFiles.
+func (s *Service) bibLibrary(root string) bibLibraryScan {
+	return s.cachedCompute("biblibrary:"+root, func() any {
+		entries, files, truncated := bib.Library(root)
+		return bibLibraryScan{entries: entries, files: files, truncated: truncated}
+	}).(bibLibraryScan)
+}
+
 func (s *Service) BibKeys(root string) ([]string, error) {
 	r, err := s.Store.Authorized(root)
 	if err != nil {
 		return nil, err
 	}
-	key := "bibkeys:" + r
-	if v, ok := s.analysis.get(key); ok {
-		return v.([]string), nil
-	}
-	entries, _, _ := bib.Library(r)
-	keys := make([]string, 0, len(entries))
-	seen := map[string]bool{}
-	for _, e := range entries {
-		if !seen[e.Key] {
-			seen[e.Key] = true
-			keys = append(keys, e.Key)
+	keys := s.cachedCompute("bibkeys:"+r, func() any {
+		entries := s.bibLibrary(r).entries
+		out := make([]string, 0, len(entries))
+		seen := map[string]bool{}
+		for _, e := range entries {
+			if !seen[e.Key] {
+				seen[e.Key] = true
+				out = append(out, e.Key)
+			}
 		}
-	}
-	sort.Strings(keys)
-	if len(keys) > 2000 {
-		keys = keys[:2000]
-	}
-	s.analysis.set(key, keys)
+		sort.Strings(out)
+		if len(out) > 2000 {
+			out = out[:2000]
+		}
+		return out
+	}).([]string)
 	return keys, nil
 }
 
@@ -1486,12 +1544,9 @@ func (s *Service) BibFiles(root string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	key := "bibfiles:" + r
-	if v, ok := s.analysis.get(key); ok {
-		return v.([]string), nil
-	}
-	files, _ := bib.BibFiles(r)
-	s.analysis.set(key, files)
+	files := s.cachedCompute("bibfiles:"+r, func() any {
+		return s.bibLibrary(r).files
+	}).([]string)
 	return files, nil
 }
 

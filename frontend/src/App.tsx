@@ -59,7 +59,7 @@ import {
 } from './api';
 import { BUILTIN_SNIPPETS, loadCustomSnippets, saveCustomSnippets, type Snippet } from './snippets';
 import { THEMES, resolveTheme } from './themes';
-import FileManagerPane, { type FileManagerMode, type RootFile } from './components/FileManagerPane';
+import FileManagerPane, { type FileManagerMode, type RootFile, type TreeChange } from './components/FileManagerPane';
 import MarkdownEditorPane from './components/MarkdownEditorPane';
 import RightSidebar, { type RightSidebarTab } from './components/RightSidebar';
 import StatusBar from './components/StatusBar';
@@ -73,6 +73,19 @@ import { loadWysiwygOptions, normalizeWysiwygOptions, saveWysiwygOptions, type W
 import { TERMINAL_THEMES, resolveTerminalTheme } from './terminalThemes';
 import { setUiLang, t } from './i18n';
 import { confirmDialog, promptDialog, DialogsHost } from './dialogs';
+import { renameEntryOnDisk, validateEntryName } from './fileOps';
+import {
+  baseNameOf,
+  emptyWorkspaceOrder,
+  isPathWithin,
+  loadWorkspaceOrder,
+  parentDirOf,
+  removePathFromOrder,
+  renamePathInOrder,
+  saveWorkspaceOrder,
+  setDirectoryOrder,
+  type WorkspaceOrder,
+} from './workspaceOrder';
 import CommandPalette, { type PaletteCommand } from './components/CommandPalette';
 import {
   MarkdownPreviewModal,
@@ -158,6 +171,7 @@ export default function App() {
   const [editorFontSize, setEditorFontSize] = createSignal(16);
   const [editorMaxWidth, setEditorMaxWidth] = createSignal(880);
   const [fileSort, setFileSort] = createSignal('name-asc');
+  const [workspaceOrders, setWorkspaceOrders] = createSignal<Record<string, WorkspaceOrder>>({});
   const [wysiwyg, setWysiwyg] = createSignal<WysiwygOptions>(loadWysiwygOptions());
   const toggleWysiwyg = () =>
     setWysiwyg((prev) => ({
@@ -234,6 +248,11 @@ export default function App() {
   const [workspaceTags, setWorkspaceTags] = createSignal<TagCountDto[]>([]);
   const [workspaceNoteNames, setWorkspaceNoteNames] = createSignal<string[]>([]);
   const [treeTick, setTreeTick] = createSignal(0);
+  const [treeChange, setTreeChange] = createSignal<TreeChange | null>(null);
+  let treeChangeSeq = 0;
+  let derivedRefreshTimer: number | undefined;
+  const [renamingTabId, setRenamingTabId] = createSignal<string | null>(null);
+  const [tabRenameValue, setTabRenameValue] = createSignal('');
 
   // Session / disk conflict state
   const [bootstrapped, setBootstrapped] = createSignal(false);
@@ -377,6 +396,55 @@ export default function App() {
     return true;
   };
 
+  const beginTabRename = (doc: DocFile) => {
+    if (!doc.path) return;
+    setTabRenameValue(doc.name);
+    setRenamingTabId(doc.id);
+  };
+
+  const cancelTabRename = () => {
+    setRenamingTabId(null);
+  };
+
+  const commitTabRename = async () => {
+    const id = renamingTabId();
+    if (!id) return;
+    const doc = docs().find((d) => d.id === id);
+    const raw = tabRenameValue();
+    setRenamingTabId(null);
+    if (!doc || !doc.path) return;
+    let nextName = raw.trim();
+    if (!nextName) {
+      pushToast('error', 'Name cannot be empty');
+      return;
+    }
+    if (nextName === doc.name) return;
+    if (!/\.[a-z0-9]+$/i.test(nextName)) {
+      const ext = /\.[^.]+$/.exec(doc.name)?.[0];
+      if (ext) nextName += ext;
+    }
+    if (nextName === doc.name) return;
+    const invalid = validateEntryName(nextName);
+    if (invalid) {
+      pushToast('error', invalid);
+      return;
+    }
+    const nextPath = `${parentDirOf(doc.path)}/${nextName}`;
+    if (await fileExists(nextPath).catch(() => false)) {
+      pushToast('error', `${nextName} already exists`);
+      return;
+    }
+    try {
+      const ws = workspaceForPath(doc.path);
+      await renameEntryOnDisk(doc.path, nextPath, ws?.path, false);
+      applyPathRename(doc.path, nextPath);
+      notifyTreeChanged([doc.path, nextPath]);
+      pushToast('ok', `Renamed to ${nextName}`);
+    } catch (e) {
+      pushToast('error', `Rename failed: ${errMsg(e)}`);
+    }
+  };
+
   const toBackendDoc = (d: DocFile): BackendDocument => ({
     id: d.id,
     name: d.name,
@@ -467,8 +535,91 @@ export default function App() {
     return saveDocById(doc.id, silent, force);
   };
 
+  const scheduleDerivedRefresh = (delay = 450) => {
+    window.clearTimeout(derivedRefreshTimer);
+    derivedRefreshTimer = window.setTimeout(() => setTreeTick((t) => t + 1), delay);
+  };
+
+  /** Targeted file-tree refresh; omitted paths mean an explicit full refresh of loaded folders. */
+  const notifyTreeChanged = (paths?: string[]) => {
+    setTreeChange({
+      paths: paths ? [...paths] : [],
+      all: paths === undefined,
+      seq: ++treeChangeSeq,
+    });
+    scheduleDerivedRefresh();
+  };
+
+  const orderLoaded = new Set<string>();
+  const orderLoads = new Map<string, Promise<WorkspaceOrder>>();
+  const orderQueues = new Map<string, Promise<void>>();
+
+  const ensureWorkspaceOrder = (root: string): Promise<WorkspaceOrder> => {
+    if (orderLoaded.has(root)) return Promise.resolve(workspaceOrders()[root] ?? emptyWorkspaceOrder());
+    const pending = orderLoads.get(root);
+    if (pending) return pending;
+    const load = loadWorkspaceOrder(root).then((order) => {
+      orderLoaded.add(root);
+      orderLoads.delete(root);
+      setWorkspaceOrders((prev) => ({ ...prev, [root]: order }));
+      return order;
+    });
+    orderLoads.set(root, load);
+    return load;
+  };
+
+  const updateWorkspaceOrder = (root: string, mutate: (order: WorkspaceOrder) => WorkspaceOrder) => {
+    const previous = orderQueues.get(root) ?? Promise.resolve();
+    const next = previous
+      .catch(() => {})
+      .then(async () => {
+        if (!workspaces().some((w) => w.path === root)) return;
+        const loaded = await ensureWorkspaceOrder(root);
+        if (!workspaces().some((w) => w.path === root)) return;
+        const current = workspaceOrders()[root] ?? loaded;
+        const updated = mutate(current);
+        setWorkspaceOrders((prev) => ({ ...prev, [root]: updated }));
+        await saveWorkspaceOrder(root, updated);
+      })
+      .catch((e) => pushToast('error', `Could not save file order: ${errMsg(e)}`));
+    orderQueues.set(root, next);
+    return next;
+  };
+
+  const applyPathRename = (oldPath: string, newPath: string) => {
+    setDocs((prev) =>
+      prev.map((d) => {
+        if (d.path === oldPath) {
+          unwatchPath(oldPath).catch(() => {});
+          watchPath(newPath).catch(() => {});
+          return { ...d, path: newPath, name: baseNameOf(newPath) };
+        }
+        if (isPathWithin(oldPath, d.path)) {
+          const nextPath = newPath + d.path.slice(oldPath.length);
+          unwatchPath(d.path).catch(() => {});
+          watchPath(nextPath).catch(() => {});
+          return { ...d, path: nextPath, name: baseNameOf(nextPath) };
+        }
+        return d;
+      }),
+    );
+    const sel = selectedFolder();
+    if (isPathWithin(oldPath, sel)) {
+      setSelectedFolder(newPath + sel.slice(oldPath.length));
+    }
+    const ws = workspaceForPath(newPath) ?? workspaceForPath(oldPath);
+    if (ws) {
+      void updateWorkspaceOrder(ws.path, (order) => renamePathInOrder(order, ws.path, oldPath, newPath));
+    }
+  };
+
   const addWorkspace = (path: string, name: string) => {
-    setWorkspaces((prev) => (prev.some((w) => w.path === path) ? prev : [...prev, { id: `ws-${Date.now()}-${prev.length}`, name, path }]));
+    if (workspaces().some((w) => w.path === path)) {
+      void ensureWorkspaceOrder(path);
+      return;
+    }
+    setWorkspaces((prev) => [...prev, { id: `ws-${Date.now()}-${prev.length}`, name, path }]);
+    void ensureWorkspaceOrder(path);
   };
 
   const closeWorkspace = (id: string) => {
@@ -484,6 +635,15 @@ export default function App() {
     if (docMode()) {
       for (const did of removed) forgetDocument(did).catch(() => {});
     }
+    orderLoaded.delete(ws.path);
+    orderLoads.delete(ws.path);
+    orderQueues.delete(ws.path);
+    setWorkspaceOrders((prev) => {
+      if (!(ws.path in prev)) return prev;
+      const next = { ...prev };
+      delete next[ws.path];
+      return next;
+    });
     setWorkspaces((prev) => prev.filter((w) => w.id !== id));
     // Keep the selected folder inside a remaining workspace.
     const sel = selectedFolder();
@@ -629,36 +789,44 @@ export default function App() {
       setSelectedFolder(path);
       watchPath(path).catch(() => {});
       setLeftMode('fileManager');
-      setTreeTick((t) => t + 1);
+      scheduleDerivedRefresh();
       pushToast('ok', `Opened workspace ${name}`);
     } catch (e) {
       pushToast('error', `Failed to open folder: ${errMsg(e)}`);
     }
   };
 
-  const handleNewFile = async () => {
-    const ws = targetWorkspace();
-    const dir = targetDirForNew();
+  let creatingBlankNote = false;
+  const createBlankNote = async (dirOverride?: string) => {
+    if (creatingBlankNote) return;
+    const overrideWs = dirOverride ? workspaceForPath(dirOverride) : undefined;
+    const ws = overrideWs ?? targetWorkspace();
+    const requestedDir = dirOverride ? dirOverride.replace(/[\\/]+$/, '') : targetDirForNew();
+    const dir = overrideWs ? requestedDir : (requestedDir ?? ws?.path);
     if (!ws || !dir) {
       pushToast('info', 'Open a folder workspace first');
       return;
     }
-    const stamp = new Date().toISOString().slice(0, 10);
-    let name = `untitled-${stamp}.md`;
-    let path = `${dir}/${name}`;
-    for (let i = 2; await fileExists(path).catch(() => false); i++) {
-      name = `untitled-${stamp}-${i}.md`;
-      path = `${dir}/${name}`;
-    }
-    const template = `# ${name.replace(/\.md$/, '').replace(/-/g, ' ')}\n\n`;
+    creatingBlankNote = true;
     try {
-      await createFile(path, false);
-      await writeFile(path, template, null);
-      setTreeTick((t) => t + 1);
+      let name = 'untitled.md';
+      let path = `${dir}/${name}`;
+      for (let i = 2; await fileExists(path).catch(() => false); i++) {
+        name = `untitled-${i}.md`;
+        path = `${dir}/${name}`;
+      }
+      await createFile(path, false); // blank 0-byte Markdown note
+      notifyTreeChanged([path]);
       await handleSelectFile(path, name, 'markdown');
     } catch (e) {
       pushToast('error', `Failed to create file: ${errMsg(e)}`);
+    } finally {
+      creatingBlankNote = false;
     }
+  };
+
+  const handleNewFile = async () => {
+    await createBlankNote();
   };
 
   const handleNewFolder = async () => {
@@ -669,10 +837,12 @@ export default function App() {
     }
     const raw = await promptDialog({ title: t('fm.newFolderBtn'), defaultValue: 'notes' });
     const name = raw?.trim();
-    if (!name) return;
+    const invalid = name ? validateEntryName(name) : 'Name cannot be empty';
+    if (!name || invalid) return;
+    const full = `${dir.replace(/[\\/]+$/, '')}/${name}`;
     try {
-      await createFile(`${dir}/${name}`, true);
-      setTreeTick((t) => t + 1);
+      await createFile(full, true);
+      notifyTreeChanged([full]);
       pushToast('ok', `Created folder ${name}`);
     } catch (e) {
       pushToast('error', `Failed to create folder: ${errMsg(e)}`);
@@ -715,7 +885,7 @@ export default function App() {
     try {
       await createFile(dest, false);
       await writeFile(dest, `# ${clean}\n\n`, null);
-      setTreeTick((t) => t + 1);
+      notifyTreeChanged([dest]);
       await handleSelectFile(dest, `${clean}.md`, 'markdown');
     } catch (e) {
       pushToast('error', `Could not create note: ${errMsg(e)}`);
@@ -751,7 +921,7 @@ export default function App() {
       }
       await createFile(dest, false);
       await writeFile(dest, res.markdown, null);
-      setTreeTick((t) => t + 1);
+      notifyTreeChanged([dest]);
       await handleSelectFile(dest, name, 'markdown');
       pushToast('ok', `Imported ${name}`);
     } catch (e) {
@@ -1026,7 +1196,7 @@ export default function App() {
         if (typeof p.editorFontSize === 'number' && p.editorFontSize >= 10 && p.editorFontSize <= 32) setEditorFontSize(p.editorFontSize);
         if (typeof p.editorMaxWidth === 'number' && p.editorMaxWidth >= 600 && p.editorMaxWidth <= 1200) setEditorMaxWidth(p.editorMaxWidth);
         if (typeof p.editorRatio === 'number' && p.editorRatio >= 0.25 && p.editorRatio <= 0.75) setEditorRatio(p.editorRatio);
-        if (typeof p.fileSort === 'string' && /^(name|modified|size)-(asc|desc)$/.test(p.fileSort)) setFileSort(p.fileSort);
+        if (typeof p.fileSort === 'string' && /^(name|modified|size|custom)-(asc|desc)$/.test(p.fileSort)) setFileSort(p.fileSort);
         if (typeof p.typewriter === 'boolean') setTypewriter(p.typewriter);
         if (typeof p.focusMode === 'boolean') setFocusMode(p.focusMode);
         if (p.cslStyle) setCslStyle(p.cslStyle);
@@ -1064,7 +1234,7 @@ export default function App() {
         if (typeof ps.editorFontSize === 'number' && ps.editorFontSize >= 10 && ps.editorFontSize <= 32) setEditorFontSize(ps.editorFontSize);
         if (typeof ps.editorMaxWidth === 'number' && ps.editorMaxWidth >= 600 && ps.editorMaxWidth <= 1200) setEditorMaxWidth(ps.editorMaxWidth);
         if (typeof ps.editorRatio === 'number' && ps.editorRatio >= 0.25 && ps.editorRatio <= 0.75) setEditorRatio(ps.editorRatio);
-        if (typeof ps.fileSort === 'string' && /^(name|modified|size)-(asc|desc)$/.test(ps.fileSort)) setFileSort(ps.fileSort);
+        if (typeof ps.fileSort === 'string' && /^(name|modified|size|custom)-(asc|desc)$/.test(ps.fileSort)) setFileSort(ps.fileSort);
         if (typeof ps.typewriter === 'boolean') setTypewriter(ps.typewriter);
         if (typeof ps.focusMode === 'boolean') setFocusMode(ps.focusMode);
         const fm = asFileManagerMode(ps.fileManagerMode) ?? asFileManagerMode(ps.sidebarTab);
@@ -1092,7 +1262,7 @@ export default function App() {
           watchPath(wp).catch(() => {});
         } catch { /* missing folder */ }
       }
-      if (wsPaths.length > 0) setTreeTick((t) => t + 1);
+      if (wsPaths.length > 0) scheduleDerivedRefresh(0);
       // The restored selection may point at a folder that no longer exists.
       const stillValid = workspaces().some(
         (w) => selectedFolder() === w.path || selectedFolder().startsWith(w.path + '/') || selectedFolder().startsWith(w.path + '\\'),
@@ -1193,20 +1363,29 @@ export default function App() {
 
     let unlistenDisk: (() => void) | undefined;
     let diskTimer: number | undefined;
-    const queueTreeRefresh = () => {
+    const pendingDiskPaths = new Set<string>();
+    let pendingDiskAll = false;
+    const queueTreeRefresh = (changed?: string) => {
+      if (changed) pendingDiskPaths.add(changed);
+      else pendingDiskAll = true;
       window.clearTimeout(diskTimer);
-      diskTimer = window.setTimeout(() => setTreeTick((t) => t + 1), 400);
+      diskTimer = window.setTimeout(() => {
+        const paths = Array.from(pendingDiskPaths);
+        const all = pendingDiskAll;
+        pendingDiskPaths.clear();
+        pendingDiskAll = false;
+        notifyTreeChanged(all ? undefined : paths);
+      }, 300);
     };
     void onDiskChange((changed: string) => {
       const active = activeDoc();
       if (!active || changed !== active.path) {
-        // Debounce tree refreshes during bulk external changes.
-        queueTreeRefresh();
+        // Coalesce watcher bursts; only the affected folders are refreshed.
+        queueTreeRefresh(changed);
         return;
       }
       // Ignore our own saves: if the disk content matches the editor,
-      // nothing external happened — just clear any stale banner and avoid
-      // triggering a full workspace rescan/tree refresh.
+      // nothing external happened — just clear any stale banner.
       readFile(changed)
         .then((disk) => {
           const cur = activeDoc();
@@ -1217,7 +1396,7 @@ export default function App() {
           }
           setExternalPath(changed);
           setExternalBanner(true);
-          queueTreeRefresh();
+          queueTreeRefresh(changed);
         })
         .catch(() => {
           // Unreadable (e.g. deleted outside): keep the previous behavior
@@ -1225,7 +1404,7 @@ export default function App() {
           if (activeDoc()?.path === changed) {
             setExternalPath(changed);
             setExternalBanner(true);
-            queueTreeRefresh();
+            queueTreeRefresh(changed);
           }
         });
     }).then((u) => { unlistenDisk = u; }).catch(() => {});
@@ -1354,7 +1533,10 @@ export default function App() {
       window.removeEventListener('pagehide', flushOnClose);
     });
   });
-  onCleanup(() => window.clearTimeout(stateTimer));
+  onCleanup(() => {
+    window.clearTimeout(stateTimer);
+    window.clearTimeout(derivedRefreshTimer);
+  });
 
   // Pandoc engines (once) + per-document export context (bib files, project).
   onMount(() => {
@@ -1810,7 +1992,7 @@ export default function App() {
           onOpenPreferences={() => setPrefsOpen(true)}
           onInsertMarkdown={emitFormat}
           onOpenDoi={() => { setDoiError(null); setDoiOpen(true); }}
-          onRefreshTree={() => setTreeTick((t) => t + 1)}
+          onRefreshTree={() => notifyTreeChanged()}
         />
 
         <AppToolbar
@@ -1863,50 +2045,39 @@ export default function App() {
               fileSort={fileSort()}
               onSortChange={setFileSort}
               workspaces={workspaces()}
+              workspaceOrders={workspaceOrders()}
+              onReorder={(wsRoot, dir, orderedNames) => {
+                void updateWorkspaceOrder(wsRoot, (order) => setDirectoryOrder(order, wsRoot, dir, orderedNames));
+              }}
               rootFiles={rootFiles()}
               activePath={activeDoc()?.path}
-              treeTick={treeTick()}
+              treeChange={treeChange()}
               selectedFolder={selectedFolder()}
               onSelectedFolder={setSelectedFolder}
               externalTagFilter={externalTagFilter()}
               onOpenFolder={() => void handleOpenFolder()}
               onCloseWorkspace={closeWorkspace}
               onSelectFile={(p, n, k, ln) => void handleSelectFile(p, n, k, ln)}
-              onTreeChanged={() => setTreeTick((t) => t + 1)}
-              onPathRenamed={(oldPath, newPath) => {
-                setDocs((prev) =>
-                  prev.map((d) => {
-                    if (d.path === oldPath) {
-                      unwatchPath(oldPath).catch(() => {});
-                      watchPath(newPath).catch(() => {});
-                      return { ...d, path: newPath, name: newPath.split(/[\\/]/).pop() ?? d.name };
-                    }
-                    if (d.path.startsWith(oldPath + '/') || d.path.startsWith(oldPath + '\\')) {
-                      const nextPath = newPath + d.path.slice(oldPath.length);
-                      unwatchPath(d.path).catch(() => {});
-                      watchPath(nextPath).catch(() => {});
-                      return { ...d, path: nextPath };
-                    }
-                    return d;
-                  }),
-                );
-                const sel = selectedFolder();
-                if (sel === oldPath || sel.startsWith(oldPath + '/') || sel.startsWith(oldPath + '\\')) {
-                  setSelectedFolder(newPath + sel.slice(oldPath.length));
-                }
-              }}
+              onCreateBlankNote={createBlankNote}
+              onTreeChanged={(paths) => notifyTreeChanged(paths)}
+              onPathRenamed={(oldPath, newPath) => applyPathRename(oldPath, newPath)}
               onPathDeleted={async (deletedPath) => {
-                const hits = docs().filter(
-                  (d) => d.path === deletedPath || d.path.startsWith(deletedPath + '/') || d.path.startsWith(deletedPath + '\\'),
-                );
+                const hits = docs().filter((d) => isPathWithin(deletedPath, d.path));
                 for (const hit of hits) {
                   if (!(await closeTab(hit.id))) return false;
                 }
                 const sel = selectedFolder();
-                if (sel === deletedPath || sel.startsWith(deletedPath + '/') || sel.startsWith(deletedPath + '\\')) {
+                if (isPathWithin(deletedPath, sel)) {
                   setSelectedFolder(workspaceForPath(sel)?.path ?? workspaces()[0]?.path ?? '');
                 }
                 return true;
+              }}
+              onPathDeletedCommitted={(deletedPath) => {
+                for (const ws of workspaces()) {
+                  if (isPathWithin(ws.path, deletedPath)) {
+                    void updateWorkspaceOrder(ws.path, (order) => removePathFromOrder(order, ws.path, deletedPath));
+                  }
+                }
               }}
               onToast={pushToast}
               theme={theme()}
@@ -1931,13 +2102,51 @@ export default function App() {
                   <div
                     role="tab"
                     aria-selected={activeId() === doc.id}
-                    class={`l-doc-tab ${activeId() === doc.id ? 'active' : ''}`}
+                    class={`l-doc-tab ${activeId() === doc.id ? 'active' : ''} ${renamingTabId() === doc.id ? 'renaming' : ''}`}
                     title={doc.path}
                     onClick={() => openDoc(doc.id)}
+                    onDblClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      beginTabRename(doc);
+                    }}
                   >
                     <span class="l-doc-tab-title">
                       {doc.kind === 'typst' ? <Code2 size={12} color={theme().accent} /> : <FileText size={12} />}
-                      <span style={{ overflow: 'hidden', 'text-overflow': 'ellipsis' }}>{doc.name}</span>
+                      <Show
+                        when={renamingTabId() === doc.id}
+                        fallback={<span style={{ overflow: 'hidden', 'text-overflow': 'ellipsis' }}>{doc.name}</span>}
+                      >
+                        <input
+                          class="l-tab-rename-input"
+                          aria-label="Rename tab"
+                          value={tabRenameValue()}
+                          ref={(el) => {
+                            requestAnimationFrame(() => {
+                              if (!el.isConnected) return;
+                              el.focus();
+                              const dot = doc.name.lastIndexOf('.');
+                              el.setSelectionRange(0, dot > 0 ? dot : doc.name.length);
+                            });
+                          }}
+                          onClick={(e) => e.stopPropagation()}
+                          onDblClick={(e) => e.stopPropagation()}
+                          onInput={(e) => setTabRenameValue(e.currentTarget.value)}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void commitTabRename();
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              cancelTabRename();
+                            }
+                          }}
+                          onBlur={() => {
+                            if (renamingTabId() === doc.id) void commitTabRename();
+                          }}
+                        />
+                      </Show>
                       <Show when={doc.dirty}><span class="l-dirty-indicator" /></Show>
                     </span>
                     <button
@@ -1945,6 +2154,7 @@ export default function App() {
                       class="l-tab-close"
                       title="Close tab"
                       aria-label={`Close ${doc.name}`}
+                      onDblClick={(e) => e.stopPropagation()}
                       onClick={(e) => {
                         e.stopPropagation();
                         void closeTab(doc.id);
@@ -2242,7 +2452,7 @@ export default function App() {
         workspaces={workspaces()}
         onClose={() => setTagManagerOpen(false)}
         onPickTag={triggerTagSearch}
-        onChanged={() => setTreeTick((t) => t + 1)}
+        onChanged={() => scheduleDerivedRefresh()}
         onToast={pushToast}
       />
 
@@ -2250,7 +2460,7 @@ export default function App() {
         open={projectPropsRoot() !== null}
         root={projectPropsRoot()}
         onClose={() => setProjectPropsRoot(null)}
-        onSaved={() => setTreeTick((t) => t + 1)}
+        onSaved={() => scheduleDerivedRefresh()}
         onToast={pushToast}
       />
 
