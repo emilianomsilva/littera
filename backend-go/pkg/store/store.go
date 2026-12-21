@@ -256,10 +256,11 @@ func (s *Store) Persist() error {
 // AcknowledgeRecovery unblocks persistence after the user accepts the backed-up recovery state.
 func (s *Store) AcknowledgeRecovery() error {
 	s.Mu.Lock()
-	defer s.Mu.Unlock()
 	s.RecoveryError = nil
 	s.persistenceBlocked = false
-	return s.Persist()
+	snap := s.snapshotLocked()
+	s.Mu.Unlock()
+	return s.writeSnapshot(snap)
 }
 
 // AuthorizeFile / Authorized — must be called with lock held (we lock inside for HTTP convenience).
@@ -354,11 +355,13 @@ func (s *Store) UpdateLocked(d Document, window string) error {
 
 func (s *Store) Sync(d Document, window string) error {
 	s.Mu.Lock()
-	defer s.Mu.Unlock()
 	if err := s.UpdateLocked(d, window); err != nil {
+		s.Mu.Unlock()
 		return err
 	}
-	return s.Persist()
+	snap := s.snapshotLocked()
+	s.Mu.Unlock()
+	return s.writeSnapshot(snap)
 }
 
 // FileTargetGet returns the per-file writing target (words, 0 = none).
@@ -379,9 +382,9 @@ func (s *Store) FileTargetGet(path string) int {
 // FileTargetSet stores (or clears, when words <= 0) the per-file target.
 func (s *Store) FileTargetSet(path string, words int) error {
 	s.Mu.Lock()
-	defer s.Mu.Unlock()
 	cp, err := s.authorizedLocked(path)
 	if err != nil {
+		s.Mu.Unlock()
 		return err
 	}
 	if s.Session.FileTargets == nil {
@@ -395,18 +398,33 @@ func (s *Store) FileTargetSet(path string, words int) error {
 		}
 		s.Session.FileTargets[cp] = words
 	}
-	return s.Persist()
+	snap := s.snapshotLocked()
+	s.Mu.Unlock()
+	return s.writeSnapshot(snap)
 }
 
 func (s *Store) Save(doc Document, window string, destination *string, force bool) (Document, error) {
 	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	if err := s.UpdateLocked(doc, window); err != nil {
+	d, snap, err := s.saveLocked(doc, window, destination, force)
+	s.Mu.Unlock()
+	if err != nil {
 		return Document{}, err
+	}
+	if err := s.writeSnapshot(snap); err != nil {
+		return Document{}, err
+	}
+	return d, nil
+}
+
+// saveLocked performs the Save state mutations while s.Mu is held and returns
+// an independent snapshot so the caller can write it after releasing the lock.
+func (s *Store) saveLocked(doc Document, window string, destination *string, force bool) (Document, persistSnapshot, error) {
+	if err := s.UpdateLocked(doc, window); err != nil {
+		return Document{}, persistSnapshot{}, err
 	}
 	owned, err := s.OwnedLocked(doc.ID, window)
 	if err != nil {
-		return Document{}, err
+		return Document{}, persistSnapshot{}, err
 	}
 	d := *owned
 	target := ""
@@ -415,22 +433,22 @@ func (s *Store) Save(doc Document, window string, destination *string, force boo
 	} else if d.Path != nil {
 		target = *d.Path
 	} else {
-		return Document{}, apperr.New("needs_path", "Choose a save location")
+		return Document{}, persistSnapshot{}, apperr.New("needs_path", "Choose a save location")
 	}
 	cTarget, err := s.authorizedLocked(target)
 	if err != nil {
-		return Document{}, err
+		return Document{}, persistSnapshot{}, err
 	}
 	for _, o := range s.Session.Documents {
 		if o.ID != d.ID && o.Path != nil && *o.Path == cTarget {
-			return Document{}, apperr.New("already_open", "Destination is already open in another tab")
+			return Document{}, persistSnapshot{}, apperr.New("already_open", "Destination is already open in another tab")
 		}
 	}
 	var current *string
 	if _, err := os.Stat(cTarget); err == nil {
 		txt, err := paths.ReadFileSafe(cTarget)
 		if err != nil {
-			return Document{}, apperr.New("io", err.Error())
+			return Document{}, persistSnapshot{}, apperr.New("io", err.Error())
 		}
 		v := Version(txt)
 		current = &v
@@ -442,10 +460,10 @@ func (s *Store) Save(doc Document, window string, destination *string, force boo
 	sameTarget := oldPath == cTarget
 	changed := current == nil || d.DiskVersion == nil || *current != *d.DiskVersion
 	if !force && sameTarget && changed {
-		return Document{}, apperr.New("conflict", "File changed outside Littera")
+		return Document{}, persistSnapshot{}, apperr.New("conflict", "File changed outside Littera")
 	}
 	if err := paths.AtomicWrite(cTarget, []byte(d.Text)); err != nil {
-		return Document{}, apperr.New("io", err.Error())
+		return Document{}, persistSnapshot{}, apperr.New("io", err.Error())
 	}
 	d.Path = &cTarget
 	d.Name = filepath.Base(cTarget)
@@ -459,8 +477,5 @@ func (s *Store) Save(doc Document, window string, destination *string, force boo
 			break
 		}
 	}
-	if err := s.Persist(); err != nil {
-		return Document{}, err
-	}
-	return d, nil
+	return d, s.snapshotLocked(), nil
 }

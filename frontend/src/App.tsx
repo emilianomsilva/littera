@@ -311,32 +311,27 @@ export default function App() {
       })),
   ]);
 
-  const wordCount = createMemo(() => {
+  const docStats = createMemo(() => {
     const content = activeDoc()?.content ?? '';
-    let count = 0;
+    let words = 0;
+    let lines = 1;
     let inWord = false;
     for (let i = 0; i < content.length; i++) {
       const c = content.charCodeAt(i);
+      if (c === 10) lines++;
       const ws = c === 32 || c === 10 || c === 13 || c === 9;
       if (ws) {
         inWord = false;
       } else if (!inWord) {
         inWord = true;
-        count++;
+        words++;
       }
     }
-    return count;
+    return { words, chars: content.length, lines };
   });
-  const charCount = createMemo(() => (activeDoc()?.content ?? '').length);
-  const lineCount = createMemo(() => {
-    const content = activeDoc()?.content ?? '';
-    if (!content) return 1;
-    let lines = 1;
-    for (let i = 0; i < content.length; i++) {
-      if (content.charCodeAt(i) === 10) lines++;
-    }
-    return lines;
-  });
+  const wordCount = createMemo(() => docStats().words);
+  const charCount = createMemo(() => docStats().chars);
+  const lineCount = createMemo(() => docStats().lines);
 
   const emitInsert = (text: string) => window.dispatchEvent(new CustomEvent('littera:insert-text', { detail: text }));
   const emitFormat = (kind: string) => window.dispatchEvent(new CustomEvent('littera:format', { detail: kind }));
@@ -1198,14 +1193,20 @@ export default function App() {
 
     let unlistenDisk: (() => void) | undefined;
     let diskTimer: number | undefined;
-    void onDiskChange((changed: string) => {
-      // Debounce tree refreshes during bulk external changes.
+    const queueTreeRefresh = () => {
       window.clearTimeout(diskTimer);
       diskTimer = window.setTimeout(() => setTreeTick((t) => t + 1), 400);
+    };
+    void onDiskChange((changed: string) => {
       const active = activeDoc();
-      if (!active || changed !== active.path) return;
+      if (!active || changed !== active.path) {
+        // Debounce tree refreshes during bulk external changes.
+        queueTreeRefresh();
+        return;
+      }
       // Ignore our own saves: if the disk content matches the editor,
-      // nothing external happened — just clear any stale banner.
+      // nothing external happened — just clear any stale banner and avoid
+      // triggering a full workspace rescan/tree refresh.
       readFile(changed)
         .then((disk) => {
           const cur = activeDoc();
@@ -1216,6 +1217,7 @@ export default function App() {
           }
           setExternalPath(changed);
           setExternalBanner(true);
+          queueTreeRefresh();
         })
         .catch(() => {
           // Unreadable (e.g. deleted outside): keep the previous behavior
@@ -1223,6 +1225,7 @@ export default function App() {
           if (activeDoc()?.path === changed) {
             setExternalPath(changed);
             setExternalBanner(true);
+            queueTreeRefresh();
           }
         });
     }).then((u) => { unlistenDisk = u; }).catch(() => {});

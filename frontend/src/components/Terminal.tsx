@@ -1,4 +1,4 @@
-import { createEffect, createSignal, onMount, onCleanup, For, Show } from 'solid-js';
+import { createEffect, createSignal, onMount, onCleanup, For, Index, Show } from 'solid-js';
 import { Plus, Terminal as TerminalIcon, X, RotateCcw } from 'lucide-solid';
 import { ptyCreate, ptyWrite, ptyKey, ptySnapshot, ptyScroll, ptyResize, ptyClose, errMsg, onPtyChange, type PtyCellDto } from '../api';
 import type { TerminalTheme } from '../terminalThemes';
@@ -222,11 +222,32 @@ export default function Terminal(props: TerminalProps) {
 
   async function recalcSize() {
     const tab = activeTab();
-    if (!screen || !tab || tab.ptyId === null || screen.clientWidth === 0 || screen.clientHeight === 0) return;
+    if (!screen || !tab || tab.ptyId === null) return;
     const style = getComputedStyle(screen);
+    const rect = screen.getBoundingClientRect();
+    const padX = (Number.parseFloat(style.paddingLeft) || 0) + (Number.parseFloat(style.paddingRight) || 0);
+    const padY = (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.paddingBottom) || 0);
     const fs = Number.parseFloat(style.fontSize) || props.fontSize;
-    const cols = Math.min(400, Math.max(20, Math.floor(screen.clientWidth / (fs * 0.62))));
-    const rows = Math.min(200, Math.max(5, Math.floor(screen.clientHeight / (fs * 1.35))));
+    const innerWidth = rect.width - padX;
+    const innerHeight = rect.height - padY;
+    if (innerWidth <= 0 || innerHeight <= 0) return;
+    // Measure the rendered cell/row instead of approximating from font-size.
+    // The screen hides overflow and subtracts padding, so scrollbars can never
+    // feed back into ResizeObserver and oscillate the grid size.
+    let cellWidth = fs * 0.62;
+    let cellHeight = fs * 1.35;
+    const sampleCell = screen.querySelector<HTMLElement>('.pty-cell');
+    if (sampleCell) {
+      const cellRect = sampleCell.getBoundingClientRect();
+      if (cellRect.width > 0) cellWidth = cellRect.width;
+    }
+    const sampleRow = screen.querySelector<HTMLElement>('.pty-row');
+    if (sampleRow) {
+      const rowRect = sampleRow.getBoundingClientRect();
+      if (rowRect.height > 0) cellHeight = rowRect.height;
+    }
+    const cols = Math.min(400, Math.max(20, Math.floor(innerWidth / Math.max(1, cellWidth))));
+    const rows = Math.min(200, Math.max(5, Math.floor(innerHeight / Math.max(1, cellHeight))));
     if (cols !== tab.cols || rows !== tab.rows) {
       try {
         await ptyResize(tab.ptyId, cols, rows);
@@ -438,34 +459,42 @@ export default function Terminal(props: TerminalProps) {
             </div>
           </Show>
           <For each={Array.from({ length: activeTab()?.rows ?? ROWS }, (_, r) => r)}>
-            {(r) => (
-              <div class="pty-row">
-                <For each={(activeTab()?.cells ?? []).slice(r * (activeTab()?.cols ?? COLS), (r + 1) * (activeTab()?.cols ?? COLS))}>
-                  {(cell, ci) => {
-                    const cursor = () =>
-                      Boolean(activeTab()?.cursorVisible) &&
-                      activeTab()?.exited === null &&
-                      r === activeTab()?.cursorRow &&
-                      ci() === activeTab()?.cursorCol;
-                    return (
-                      <span
-                        class={cursor() ? 'pty-cell pty-cursor' : 'pty-cell'}
-                        style={{
-                          color: cell.inverse ? (cell.bg ?? props.theme.bg) : (cell.fg ?? undefined),
-                          background: cell.inverse ? (cell.fg ?? props.theme.fg) : (cell.bg ?? undefined),
-                          'font-weight': cell.bold ? 700 : undefined,
-                          'font-style': cell.italic ? 'italic' : undefined,
-                          'text-decoration': cell.underline ? 'underline' : undefined,
-                          opacity: cell.dim ? 0.6 : undefined,
-                        }}
-                      >
-                        {cell.ch}
-                      </span>
-                    );
-                  }}
-                </For>
-              </div>
-            )}
+            {(r) => {
+              const rowCells = () => {
+                const tab = activeTab();
+                const cols = tab?.cols ?? COLS;
+                const cells = tab?.cells ?? [];
+                return Array.from({ length: cols }, (_, col) => cells[r * cols + col]);
+              };
+              return (
+                <div class="pty-row">
+                  <Index each={rowCells()}>
+                    {(cell, ci) => {
+                      const cursor = () =>
+                        Boolean(activeTab()?.cursorVisible) &&
+                        activeTab()?.exited === null &&
+                        r === activeTab()?.cursorRow &&
+                        ci === activeTab()?.cursorCol;
+                      return (
+                        <span
+                          class={cursor() ? 'pty-cell pty-cursor' : 'pty-cell'}
+                          style={{
+                            color: cell()?.inverse ? (cell()?.bg ?? props.theme.bg) : (cell()?.fg ?? undefined),
+                            background: cell()?.inverse ? (cell()?.fg ?? props.theme.fg) : (cell()?.bg ?? undefined),
+                            'font-weight': cell()?.bold ? 700 : undefined,
+                            'font-style': cell()?.italic ? 'italic' : undefined,
+                            'text-decoration': cell()?.underline ? 'underline' : undefined,
+                            opacity: cell()?.dim ? 0.6 : undefined,
+                          }}
+                        >
+                          {cell()?.ch ?? ' '}
+                        </span>
+                      );
+                    }}
+                  </Index>
+                </div>
+              );
+            }}
           </For>
         </Show>
       </div>

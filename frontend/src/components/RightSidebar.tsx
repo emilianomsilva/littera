@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
 import { BookMarked, Files, Link2, ListOrdered, Paperclip, Share2, Sparkles } from 'lucide-solid';
 import type { DocFile, DocKind, FileEntry, WorkspaceFolder } from '../data';
 import { formatCitations, getWorkspaceGraph, listWorkspace, searchWorkspaceRich, type FormattedCitationDto, type GraphDto, type RichSearchMatch } from '../api';
@@ -46,13 +46,16 @@ export default function RightSidebar(props: RightSidebarProps) {
     { equals: (a, b) => a?.id === b?.id && a?.path === b?.path && a?.name === b?.name && a?.kind === b?.kind },
   );
 
-  const headings = createMemo(() => {
-    if (props.tab !== 'toc') return [];
-    const doc = props.activeDoc;
-    if (!doc) return [];
-    const lines = doc.content.split('\n');
-    const out: { level: number; title: string; line: number }[] = [];
-    if (doc.kind === 'typst') {
+  interface HeadingItem {
+    level: number;
+    title: string;
+    line: number;
+  }
+
+  const computeHeadings = (kind: DocKind, content: string): HeadingItem[] => {
+    const lines = content.split('\n');
+    const out: HeadingItem[] = [];
+    if (kind === 'typst') {
       let inBlock = false;
       for (let i = 0; i < lines.length; i++) {
         const ln = lines[i];
@@ -78,7 +81,36 @@ export default function RightSidebar(props: RightSidebarProps) {
       if (m) out.push({ level: m[1].length, title: m[2].trim(), line: i + 1 });
     }
     return out;
+  };
+
+  // Debounce TOC extraction while typing; document switches update immediately.
+  const [headings, setHeadings] = createSignal<HeadingItem[]>([]);
+  let tocTimer: number | undefined;
+  let lastTocDocId = '';
+  createEffect(() => {
+    const doc = props.activeDoc;
+    const tab = props.tab;
+    window.clearTimeout(tocTimer);
+    if (tab !== 'toc' || !doc) {
+      lastTocDocId = '';
+      setHeadings([]);
+      return;
+    }
+    const id = doc.id;
+    const kind = doc.kind;
+    const content = doc.content;
+    if (id !== lastTocDocId) {
+      lastTocDocId = id;
+      setHeadings(computeHeadings(kind, content));
+      return;
+    }
+    tocTimer = window.setTimeout(() => {
+      const current = props.activeDoc;
+      if (!current || current.id !== id || props.tab !== 'toc') return;
+      setHeadings(computeHeadings(kind, content));
+    }, 180);
   });
+  onCleanup(() => window.clearTimeout(tocTimer));
 
   const citedKeys = createMemo<string[]>(() => {
     if (props.tab !== 'references') return [];

@@ -36,4 +36,5 @@ function createWidget(state: EditorState, node: SyntaxNodeRef): RuleWidget | und
   return new RuleWidget(node.node);
 }
 
-export const renderHorizontalRules = [renderBlockWidgets(shouldHandleNode, createWidget)];
+export const horizontalRulesBlockWidgets = { shouldHandleNode, createWidget };
+export const renderHorizontalRules = [renderBlockWidgets(horizontalRulesBlockWidgets)];

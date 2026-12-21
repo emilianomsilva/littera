@@ -567,7 +567,8 @@ func (s *Service) DocForget(id, window string) error {
 		}
 	}
 	s.Store.Session.Documents = kept
-	return s.Store.Persist()
+	s.Store.SchedulePersist()
+	return nil
 }
 
 // --- documents (continued) ---

@@ -8,12 +8,71 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 )
 
 const (
 	MaxFileBytes  = 100 * 1024 * 1024
 	MaxWriteBytes = 100 * 1024 * 1024
+
+	// selfWriteWindow suppresses watcher echoes of writes initiated by the app
+	// itself (autosaves, exports, renames) without affecting external edits.
+	selfWriteWindow = 2 * time.Second
 )
+
+var (
+	selfWriteMu sync.Mutex
+	selfWrites  = map[string]time.Time{}
+)
+
+func markSelfWrite(path string) {
+	clean := filepath.Clean(path)
+	now := time.Now()
+	selfWriteMu.Lock()
+	selfWrites[clean] = now
+	if len(selfWrites) > 512 {
+		for p, t := range selfWrites {
+			if now.Sub(t) > selfWriteWindow {
+				delete(selfWrites, p)
+			}
+		}
+	}
+	selfWriteMu.Unlock()
+}
+
+// IsRecentSelfWrite reports whether path was recently written by Littera.
+func IsRecentSelfWrite(path string) bool {
+	clean := filepath.Clean(path)
+	selfWriteMu.Lock()
+	defer selfWriteMu.Unlock()
+	t, ok := selfWrites[clean]
+	if !ok {
+		return false
+	}
+	if time.Since(t) > selfWriteWindow {
+		delete(selfWrites, clean)
+		return false
+	}
+	return true
+}
+
+// HasRecentSelfWriteUnder reports whether a recent self-write lies inside root.
+func HasRecentSelfWriteUnder(root string) bool {
+	now := time.Now()
+	selfWriteMu.Lock()
+	defer selfWriteMu.Unlock()
+	for p, t := range selfWrites {
+		if now.Sub(t) > selfWriteWindow {
+			delete(selfWrites, p)
+			continue
+		}
+		if IsWithinBase(root, p) {
+			return true
+		}
+	}
+	return false
+}
 
 var (
 	MDExtensions      = []string{".md", ".markdown", ".mdown", ".mkdn", ".mdwn", ".mdtxt", ".mdtext"}
@@ -80,6 +139,8 @@ func AtomicWrite(path string, data []byte) error {
 	if parent == "" {
 		return fmt.Errorf("Missing parent")
 	}
+	// Mark before the rename so a watcher event cannot race ahead of the mark.
+	markSelfWrite(path)
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	tmp := filepath.Join(parent, ".littera-atomic-"+hex.EncodeToString(b[:])+".tmp")

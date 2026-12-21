@@ -66,4 +66,5 @@ function createWidget(state: EditorState, node: SyntaxNodeRef): IFrameWidget | u
   return new IFrameWidget(match[1], node.node);
 }
 
-export const renderIframes = [renderBlockWidgets(shouldHandleNode, createWidget)];
+export const iframesBlockWidgets = { shouldHandleNode, createWidget };
+export const renderIframes = [renderBlockWidgets(iframesBlockWidgets)];

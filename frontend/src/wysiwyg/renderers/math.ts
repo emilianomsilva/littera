@@ -105,4 +105,5 @@ function createWidget(state: EditorState, node: SyntaxNodeRef): MathWidget | und
   return new MathWidget(equation, displayMode, node.node);
 }
 
-export const renderMath = [renderBlockWidgets(shouldHandleNode, createWidget)];
+export const mathBlockWidgets = { shouldHandleNode, createWidget };
+export const renderMath = [renderBlockWidgets(mathBlockWidgets)];

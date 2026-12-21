@@ -1,20 +1,21 @@
 import type { Extension } from '@codemirror/state';
 import type { WysiwygOptions } from '../config';
+import { renderBlockWidgets, type BlockWidgetHandler } from './base';
 import { renderPersistentMarks } from './persistentMarks';
 import { codeBackground } from './codeBackground';
 import { renderHeadings } from './headings';
 import { renderEmphasis } from './emphasis';
 import { renderLinks } from './links';
 import { renderImages } from './images';
-import { renderMath } from './math';
-import { renderMermaid } from './mermaid';
+import { mathBlockWidgets } from './math';
+import { mermaidBlockWidgets } from './mermaid';
 import { renderTasks } from './tasks';
 import { renderCitations } from './citations';
-import { renderTables } from './tables';
-import { renderIframes } from './iframes';
+import { tablesBlockWidgets } from './tables';
+import { iframesBlockWidgets } from './iframes';
 import { renderBlockquotes } from './blockquotes';
 import { renderPandoc } from './pandoc';
-import { renderHorizontalRules } from './horizontalRules';
+import { horizontalRulesBlockWidgets } from './horizontalRules';
 import { renderAdmonitions } from './admonitions';
 import { renderRawAdmonitions } from './rawAdmonitions';
 
@@ -32,15 +33,21 @@ export function buildMarkdownRenderExtensions(options: WysiwygOptions): Extensio
   if (isPreview && options.renderEmphasis) ext.push(renderEmphasis);
   if (isPreview && options.renderLinks) ext.push(renderLinks);
   if (isPreview && options.renderImages) ext.push(renderImages);
-  if (isPreview && options.renderMath) ext.push(...renderMath);
-  if (isPreview) ext.push(...renderMermaid);
+
+  // One shared block-widget field scans the syntax tree once per transaction
+  // instead of five independent StateFields each doing a full-document pass.
+  const blockHandlers: BlockWidgetHandler[] = [];
+  if (isPreview && options.renderMath) blockHandlers.push(mathBlockWidgets);
+  if (isPreview) blockHandlers.push(mermaidBlockWidgets);
+  if (isPreview && options.renderTables) blockHandlers.push(tablesBlockWidgets);
+  if (isPreview && options.renderIframes) blockHandlers.push(iframesBlockWidgets);
+  if (isPreview && options.renderHorizontalRules) blockHandlers.push(horizontalRulesBlockWidgets);
+  if (blockHandlers.length > 0) ext.push(renderBlockWidgets(blockHandlers));
+
   if (isPreview && options.renderTasks) ext.push(renderTasks);
   if (isPreview && options.renderCitations) ext.push(renderCitations);
-  if (isPreview && options.renderTables) ext.push(...renderTables);
-  if (isPreview && options.renderIframes) ext.push(...renderIframes);
   if (isPreview && options.renderEmphasis) ext.push(...renderBlockquotes);
   if (isPreview && options.renderPandoc) ext.push(...renderPandoc);
-  if (isPreview && options.renderHorizontalRules) ext.push(...renderHorizontalRules);
   if (isPreview && options.renderAdmonitions) ext.push(...renderAdmonitions);
   if (isRaw || !options.renderAdmonitions) ext.push(...renderRawAdmonitions);
 

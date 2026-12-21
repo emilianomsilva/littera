@@ -79,11 +79,12 @@ function shouldHandleNode(node: SyntaxNodeRef): boolean {
 function createWidget(state: EditorState, node: SyntaxNodeRef): TableWidget | undefined {
   const source = state.sliceDoc(node.from, node.to);
   if (!source.includes('\n')) return undefined;
-  const line = state.doc.lineAt(node.from);
-  const lines = state.doc.toString().split('\n');
-  const table = parseTableAtCursor(lines, line.number - 1);
+  // Parse only this table's source instead of splitting the whole document
+  // once per table on every transaction.
+  const table = parseTableAtCursor(source.split('\n'), 0);
   if (!table) return undefined;
   return new TableWidget(table, source, node.from, node.to);
 }
 
-export const renderTables = [renderBlockWidgets(shouldHandleNode, createWidget)];
+export const tablesBlockWidgets = { shouldHandleNode, createWidget };
+export const renderTables = [renderBlockWidgets(tablesBlockWidgets)];

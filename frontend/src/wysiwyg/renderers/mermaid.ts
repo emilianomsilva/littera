@@ -132,4 +132,5 @@ function createWidget(state: EditorState, node: SyntaxNodeRef): MermaidWidget | 
   return new MermaidWidget(graph, node.node, dark);
 }
 
-export const renderMermaid = [renderBlockWidgets(shouldHandleNode, createWidget)];
+export const mermaidBlockWidgets = { shouldHandleNode, createWidget };
+export const renderMermaid = [renderBlockWidgets(mermaidBlockWidgets)];

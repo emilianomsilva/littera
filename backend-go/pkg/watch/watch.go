@@ -156,6 +156,12 @@ func (h *Hub) loopNative(s *sub, w *fsnotify.Watcher) {
 }
 
 func (h *Hub) emit(s *sub, p string) {
+	// Littera's own atomic writes (autosave, saves, exports) must not look like
+	// external filesystem changes: otherwise every autosave clears analysis
+	// caches and triggers a full tree/workspace rescan in the UI.
+	if paths.IsRecentSelfWrite(p) {
+		return
+	}
 	h.mu.Lock()
 	wins := make([]string, 0, len(s.windows))
 	for k := range s.windows {
@@ -232,6 +238,13 @@ func (h *Hub) loopPoll(s *sub) {
 			next := stamp(s.path, s.isDir)
 			if next != prev {
 				prev = next
+				if s.isDir {
+					if paths.HasRecentSelfWriteUnder(s.path) {
+						continue
+					}
+				} else if paths.IsRecentSelfWrite(s.path) {
+					continue
+				}
 				h.emit(s, s.path)
 			}
 		}
