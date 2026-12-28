@@ -1,0 +1,43 @@
+namespace littera
+
+test "render sanitizes and linkifies" {
+    let html = render_markdown("# Title\n\nSee [[Note A|Alias]] and #pkm and [bad](javascript:alert(1)) and [url](https://example.com/#frag).\n") catch { _ => fail std.NotFound {} }
+    assert !html.contains("javascript:")
+    assert html.contains("data-target=\"Note A\"")
+    assert html.contains("data-tag=\"pkm\"")
+    assert !html.contains("data-tag=\"frag\"")
+}
+
+test "frontmatter card" {
+    let src = "---\ntitle: \"Test Title\"\nauthor:\n  - Emiliano M. Silva\ndate: 2026-12-15\ntags:\n  - proof\n  - markdown\nkeywords: [mermaid, katex]\n---\n\n# Heading\n\nBody text.\n"
+    let html = render_markdown(src) catch { _ => fail std.NotFound {} }
+    assert html.contains("class=\"md-frontmatter\"")
+    assert html.contains("Test Title")
+    assert html.contains("Emiliano M. Silva")
+    assert html.contains("2026-12-15")
+    assert html.contains("data-tag=\"proof\"")
+    assert html.contains("data-tag=\"markdown\"")
+    assert html.contains("data-tag=\"mermaid\"")
+    assert html.contains("<h1>Heading</h1>")
+    assert !html.contains("<hr")
+}
+
+test "frontmatter escapes html" {
+    let src = "---\ntitle: \"<script>alert(1)</script>\"\n---\n\n# Hi\n"
+    let html = render_markdown(src) catch { _ => fail std.NotFound {} }
+    assert !html.contains("<script>")
+    assert html.contains("&lt;script&gt;")
+}
+
+test "unclosed frontmatter not consumed" {
+    let html = render_markdown("---\ntitle: Not Closed\n\n# Hi\n") catch { _ => fail std.NotFound {} }
+    assert !html.contains("md-frontmatter")
+}
+
+test "thematic break not frontmatter" {
+    let html = render_markdown("---\njust a paragraph\n---\n\n# Hi\n") catch { _ => fail std.NotFound {} }
+    assert !html.contains("md-frontmatter")
+    assert html.contains("just a paragraph")
+}
+
+

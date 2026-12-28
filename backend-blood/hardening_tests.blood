@@ -1,0 +1,137 @@
+namespace littera
+
+test "query_param survives malformed queries" {
+    assert query_param(b"flag", "flag") == ""
+    assert query_param(b"flag", "other") == ""
+    assert query_param(b"root=%2Ftmp%2Fws", "root") == "/tmp/ws"
+    assert query_param(b"a=1&&root=%2Ftmp+dir&b=2", "root") == "/tmp dir"
+    assert query_param(b"token", "token") == ""
+    assert query_param(b"root=", "root") == ""
+    assert query_param(b"root=%", "root") == "%"
+    assert query_param(b"root=%FF", "root") == "%FF"
+    assert percent_decode("%4") == "%4"
+    assert percent_decode("%41b+c") == "Ab c"
+}
+
+test "path helpers edge cases" {
+    assert base_name("/a") == "a"
+    assert base_name("/tmp/dir/a.md") == "a.md"
+    assert base_name("a.md") == "a.md"
+    assert base_name("/tmp/dir/") == "dir"
+    assert extension_of("/a/b.md") == ".md"
+    assert extension_of("/a/.hidden") == ""
+    assert strip_file_url("file:///tmp/a") == "/tmp/a"
+    assert strip_file_url("file://localhost/tmp/a") == "/tmp/a"
+    assert validate_path("/tmp/a").is_ok()
+    assert validate_path("relative").is_err()
+    assert validate_path("/tmp/../x").is_err()
+}
+
+test "search helpers handle awkward text" {
+    assert slice_str("héllo", 0, 2) == "h"
+    assert slice_str("héllo", 99, 200) == ""
+    assert take_runes("héllo", 2) == "hé"
+    assert first_heading("# \nbody") == ""
+    assert note_stem("A.MD") == "A"
+    let pq = parse_query("\"foo bar\"|baz -qux", false)
+    assert match_line(pq, "foo bar present").0
+    let seen: Set<str> = Set.new()
+    let counts: Map<str, i64> = Map.new()
+    scan_line_tags("#tag #123 # ", mut seen, mut counts)
+    assert counts.contains("#tag")
+    assert !counts.contains("#123")
+    assert file_has_tag("---\ntags:\n  - proof\n---\n", "proof")
+    assert !file_has_tag("#proof-block", "proof")
+    let links = collect_link_targets("[[ünïcode|alias]] [[unclosed\n[[ok]]")
+    assert links.contains("ünïcode")
+    assert links.contains("ok")
+    let counts2: Map<str, i64> = Map.new()
+    merge_tag_counts(mut counts2, [TagCount { tag: "#a", count: 2 }, TagCount { tag: "#b", count: 1 }])
+    merge_tag_counts(mut counts2, [TagCount { tag: "#a", count: 3 }])
+    assert counts2.get_cloned("#a") == .Some(5)
+    assert counts2.get_cloned("#b") == .Some(1)
+}
+
+test "markdown parsers handle malformed input" {
+    assert fm_split_inline_list("").len() == 0
+    assert fm_split_inline_list("[]").len() == 0
+    assert split_frontmatter("\u{feff}").2 == false
+    assert split_frontmatter("\u{feff}---\ntitle: x\n---\nbody").2 == true
+    assert fm_parse_kv(":").is_none()
+    let html1 = render_markdown("[[[[ ``` \n# \n<link href=\"javascript:alert(1)\">") catch { _ => fail std.NotFound {} }
+    assert !html1.contains("href=\"javascript:")
+    let html2 = render_markdown("\u{feff}---\ntags: [\n---\n\nx") catch { _ => fail std.NotFound {} }
+    assert html2.contains("md-frontmatter") || !html2.is_empty()
+    let html3 = render_markdown("```\nunterminated") catch { _ => fail std.NotFound {} }
+    assert html3.contains("unterminated")
+    assert sanitize_links("<a href=\"java\n\">").len() > 0
+}
+
+test "proofing parsers handle malformed input" {
+    assert col_of("héllo", 999) == 6
+    assert trim_set("...hi...", ".") == "hi"
+    assert trim_set("", ".") == ""
+    assert trim_set("é", "é") == ""
+    assert trim_set("“hi”", "“”") == "hi"
+    assert trim_set("éabcé", "é") == "abc"
+    let issues = parse_pipe_output("& word: a, b, c\n&\n*\n# ok\n")
+    assert issues.len() >= 1
+    let (ln, col) = lt_line_col([0, 5], 3, 999999)
+    assert ln >= 1 && col >= 1
+    let ti = lint_typst("TODO\n\n\nFIXME   \n// comment\n/* block\n")
+    assert ti.len() >= 1
+    assert lint_typst("").len() == 0
+}
+
+test "lsp parsing survives malformed frames and edits" {
+    let huge_raw = std.bytes.of_str("Content-Length: 18446744073709551615\r\n\r\n")
+    let huge = std.bytes.Bytes.from_vec(move huge_raw)
+    assert lsp_try_frame(huge).is_none()
+    let no_body_raw = std.bytes.of_str("Content-Length: 10\r\n\r\nshort")
+    let no_body = std.bytes.Bytes.from_vec(move no_body_raw)
+    assert lsp_try_frame(no_body).is_none()
+    let good_raw = std.bytes.of_str("Content-Length: 2\r\n\r\n{}rest")
+    let good = std.bytes.Bytes.from_vec(move good_raw)
+    match lsp_try_frame(good) {
+        .Some((body, rest)) => {
+            assert body == "{}"
+            assert (rest.to_str() catch { _ => "" }) == "rest"
+        }
+        .None => assert false,
+    }
+    assert offset_of_pos("a😀b", 0, 999) == 6
+    assert decode_cp_at("", 0).0 == 0
+    let edits: Vec<TextEditRaw> = [
+        TextEditRaw { range: LspRange { start: LspPosition { line: 0, character: 99 }, end: LspPosition { line: 0, character: 100 } }, newText: "!" },
+        TextEditRaw { range: LspRange { start: LspPosition { line: -5, character: -5 }, end: LspPosition { line: -1, character: -1 } }, newText: ">" },
+        TextEditRaw { range: LspRange { start: LspPosition { line: 9223372036854775807, character: 9223372036854775807 }, end: LspPosition { line: 9223372036854775807, character: 9223372036854775807 } }, newText: "?" },
+    ]
+    let out = apply_edits("héllo", edits)
+    assert out.contains(">")
+    assert out.contains("?")
+    assert out.contains("!")
+    assert parse_text_edits("not json").len() == 0
+    assert parse_text_edits("null").len() == 0
+}
+
+test "bib parsing survives malformed input" {
+    let entries = bib_parse("@article{bad, title = {unclosed\n@book{ok, title={T}, author={Doe, Jane and {}}}")
+    assert entries.len() <= 2
+    let fields: Map<str, str> = Map.new()
+    let e = BibEntry { key: "x", typ: "misc", fields }
+    assert format_bib(e.clone(), "apa").len() > 0
+    assert format_bib(e.clone(), "chicago").len() > 0
+    assert split_authors("").len() == 0
+    assert split_authors("{").len() == 0
+    assert split_authors("Plato").len() == 1
+    assert join_names([], ", ", " & ") == ""
+}
+
+test "tool output parsers survive garbage" {
+    let d = parse_diags("error: boom\n  ┌─ x.typ:999999999999999999999999:4\nwarning: w\n")
+    assert d.len() >= 1
+    assert parse_diags("").len() == 0
+    assert page_number_of("thing-18446744073709551616.svg") == -1
+    assert page_number_of("thing-9999999999999999999.svg") == -1
+    assert page_number_of("thing-3.svg") == 3
+}

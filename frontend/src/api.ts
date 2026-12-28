@@ -51,6 +51,15 @@ function isWailsRuntimePresent(): boolean {
 
 async function ensureTransport(): Promise<boolean> {
   if (wailsOK !== null) return wailsOK;
+  // Blood sidecar mode: the launcher passes goPort/goToken in the URL query;
+  // force HTTP transport even inside the Wails webview.
+  try {
+    const q = new URLSearchParams(window.location.search);
+    if (q.get("goPort") || q.get("goToken")) {
+      wailsOK = false;
+      return false;
+    }
+  } catch { /* non-browser */ }
   if (isWailsRuntimePresent()) {
     wailsOK = true;
     return true;
@@ -84,6 +93,13 @@ function isCancelError(e: unknown): boolean {
 
 async function viaWails<T>(w: () => Promise<T>, f: () => Promise<T>): Promise<T> {
   if (wailsOK === false) return f();
+  try {
+    const q = new URLSearchParams(window.location.search);
+    if (q.get("goPort") || q.get("goToken")) {
+      wailsOK = false;
+      return f();
+    }
+  } catch { /* non-browser */ }
   try {
     const r = await w();
     wailsOK = true;
@@ -568,68 +584,74 @@ export async function renderMarkdown(content: string): Promise<string> {
 
 // --- pickers ---
 
-export async function pickWorkspaceFolder(): Promise<string | null> {
-  if (wailsOK === false) return Http.pickWorkspaceFolder();
+function inSidecarMode(): boolean {
   try {
-    const p = await WailsApp.PickFolder();
-    wailsOK = true;
-    return p || null;
-  } catch (e) {
-    if (isCancelError(e)) return null;
-    if (wailsOK === null && !isWailsRuntimePresent()) {
-      wailsOK = false;
-      return Http.pickWorkspaceFolder();
-    }
-    throw e;
+    const q = new URLSearchParams(window.location.search);
+    return Boolean(q.get("goPort") || q.get("goToken"));
+  } catch {
+    return false;
   }
+}
+
+function hasHostDialogRuntime(): boolean {
+  return isWailsRuntimePresent() || inSidecarMode();
+}
+
+async function authorizePickedPath(path: string): Promise<void> {
+  if (inSidecarMode()) await Http.authorizePath(path);
+}
+
+export async function pickWorkspaceFolder(): Promise<string | null> {
+  if (hasHostDialogRuntime()) {
+    try {
+      const p = await WailsApp.PickFolder();
+      return p || null;
+    } catch (e) {
+      if (isCancelError(e)) return null;
+    }
+  }
+  return Http.pickWorkspaceFolder();
 }
 export async function pickSaveFile(defaultName: string, filters?: { name: string; extensions: string[] }[]): Promise<string | null> {
-  if (wailsOK === false) return Http.pickSaveFile(defaultName, filters);
-  try {
-    const p = await WailsApp.PickSave(defaultName);
-    wailsOK = true;
-    void filters;
-    return p || null;
-  } catch (e) {
-    if (isCancelError(e)) return null;
-    if (wailsOK === null && !isWailsRuntimePresent()) {
-      wailsOK = false;
-      return Http.pickSaveFile(defaultName, filters);
+  if (hasHostDialogRuntime()) {
+    try {
+      const p = await WailsApp.PickSave(defaultName);
+      const out = p || null;
+      if (out) await authorizePickedPath(out);
+      return out;
+    } catch (e) {
+      if (isCancelError(e)) return null;
     }
-    throw e;
   }
+  return Http.pickSaveFile(defaultName, filters);
 }
 export async function pickImportFile(): Promise<string | null> {
-  if (wailsOK === false) return Http.pickImportFile();
-  try {
-    const p = await WailsApp.PickImport();
-    wailsOK = true;
-    return p || null;
-  } catch (e) {
-    if (isCancelError(e)) return null;
-    if (wailsOK === null && !isWailsRuntimePresent()) {
-      wailsOK = false;
-      return Http.pickImportFile();
+  if (hasHostDialogRuntime()) {
+    try {
+      const p = await WailsApp.PickImport();
+      const out = p || null;
+      if (out) await authorizePickedPath(out);
+      return out;
+    } catch (e) {
+      if (isCancelError(e)) return null;
     }
-    throw e;
   }
+  return Http.pickImportFile();
 }
 export async function selectBackendPath(kind: 'folder' | 'save' | 'file', name?: string): Promise<string | null> {
   if (kind === 'folder') return pickWorkspaceFolder();
   if (kind === 'save') return pickSaveFile(name ?? 'Untitled.md');
-  if (wailsOK === false) return Http.selectBackendPath(kind, name);
-  try {
-    const p = await WailsApp.PickFile();
-    wailsOK = true;
-    return p || null;
-  } catch (e) {
-    if (isCancelError(e)) return null;
-    if (wailsOK === null && !isWailsRuntimePresent()) {
-      wailsOK = false;
-      return Http.selectBackendPath(kind, name);
+  if (hasHostDialogRuntime()) {
+    try {
+      const p = await WailsApp.PickFile();
+      const out = p || null;
+      if (out) await authorizePickedPath(out);
+      return out;
+    } catch (e) {
+      if (isCancelError(e)) return null;
     }
-    throw e;
   }
+  return Http.selectBackendPath(kind, name);
 }
 export async function exportHtmlFile(path: string, html: string): Promise<void> {
   return viaWails(() => WailsApp.ExportHtml(path, html) as unknown as Promise<void>, () => Http.exportHtmlFile(path, html));

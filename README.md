@@ -4,11 +4,11 @@
 
 # Littera
 
-**Desktop IDE for Typst (`.typ`) & Markdown (`.md`)** with live preview, embedded host terminal, Zettelkasten PKM, and Pandoc academic publishing — built with **Wails v3 + Go + SolidJS**.
+**Desktop IDE for Typst (`.typ`) & Markdown (`.md`)** with live preview, embedded host terminal, Zettelkasten PKM, and Pandoc academic publishing — built with **Wails v3 + Blood + SolidJS**.
 
 [![AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev)
-[![Wails v3](https://img.shields.io/badge/Shell-Wails%20v3-red)](https://wails.io)
+[![Go](https://img.shields.io/badge/Shell-Go%20%2F%20Wails%20v3-00ADD8?logo=go&logoColor=white)](https://wails.io)
+[![Blood](https://img.shields.io/badge/Backend-Blood-8b0000)](docs/backend-blood.md)
 [![SolidJS](https://img.shields.io/badge/UI-SolidJS%20%2B%20TypeScript-2c4f7c)](https://solidjs.com)
 [![Typst](https://img.shields.io/badge/Typst-CLI-239DAD?logo=typst&logoColor=white)](https://typst.app)
 
@@ -20,11 +20,13 @@
 
 **Littera** is an offline-first desktop IDE for **Typst** and **Markdown** that combines multi-folder workspaces, live preview, an embedded interactive terminal, and academic / PKM tooling:
 
-1. **Wails v3 + Go Backend (`main.go`, `services/`, `backend-go/`):**
-   - Atomic file saves, conflict detection, symlink-safe canonical path authorization, and crash-recovery session persistence (`session-v1.json`).
-   - Host tool integration (`os/exec`): Typst live SVG preview with diagnostics & PDF export, Pandoc import/export (`docx`, `odt`, `epub`, `tex`), and interactive PTY shell (`creack/pty` + VT/ANSI emulator with scrollback).
-   - Bounded cancellable full-text & `#tag` search, `[[wikilink]]` rename previews/updates, and recursive `fsnotify` file watching.
-   - Optional standalone HTTP server (`backend-go/cmd/littera-go`) for browser preview mode.
+1. **Wails v3 Shell + Embedded Blood Backend (`main.go`, `services/`, `backend-blood/`):**
+   - Distributed as a **single executable** (`littera`): the Blood backend (`littera-blood`) is embedded via `//go:embed bin/littera-blood`, extracted once to `~/.cache/littera/littera-blood-<hash>`, and supervised/auto-restarted on the same port and token. See [docs/backend-blood.md](docs/backend-blood.md).
+   - Native OS file/folder pickers via `services.DialogService` (with `zenity`/`qarma`/`yad`/`kdialog` fallback in browser/dev mode).
+   - Atomic temp+rename file saves, conflict detection, symlink-safe canonical path authorization, and coalesced session persistence (`session-v1.json`).
+   - Host tool integration: Typst live SVG preview with in-flight superseding & PDF/page export, persistent `tinymist` LSP sessions (per-root lock), Pandoc import/export (`docx`, `odt`, `epub`, `tex`), and interactive PTY shell with incremental row snapshots and SSE updates.
+   - Parallel full-text & `#tag` search, 2 s analysis cache (invalidated on self-writes and watcher events), `[[wikilink]]` rename previews/updates, and kernel file watching (`pkg/watch`).
+   - The previous Go backend (`backend-go/`, `services/app.go`) has been removed and remains only in git history.
 2. **SolidJS + TypeScript UI (`frontend/`):**
    - Context-aware Ribbon (`File | Home | Insert | History | Review | View`) adapting to `.typ` vs `.md`.
    - Inline **WYSIWYG Markdown editor** (Zettlr-style Preview/Raw modes: hidden markup with cursor-adjacent reveal, task checkboxes, images, KaTeX math, Mermaid, tables, admonitions, citations, wikilinks, Pandoc spans/divs).
@@ -57,7 +59,9 @@ cd littera
 ./scripts/install.sh --user
 ```
 
-Requirements for building from source: Linux, Go 1.26+, Node.js/npm, Git, a C compiler, and the GTK4/WebKitGTK 6.0 development packages. See [`docs/installation.md`](docs/installation.md) for options, prerequisites, update behavior, and uninstall instructions.
+Requirements for building from source: Linux, Blood 0.0.25+, Go 1.26+, Node.js/npm, Git, a C compiler, and the GTK4/WebKitGTK 6.0 development packages. See [`docs/installation.md`](docs/installation.md) for options, prerequisites, update behavior, and uninstall instructions.
+
+The Linux desktop entry registers `MimeType=text/typst;` only, so installing Littera does not override your default Markdown or plain-text viewer.
 
 ---
 
@@ -65,30 +69,18 @@ Requirements for building from source: Linux, Go 1.26+, Node.js/npm, Git, a C co
 
 ```text
 littera/
-├── main.go                 # Wails v3 application entry point & event bridge
-├── services/               # Wails-bound AppService + native OS dialogs
-├── backend-go/
-│   ├── cmd/littera-go/     # Standalone HTTP backend for browser preview
-│   └── pkg/
-│       ├── core/           # Shared business logic (used by Wails & HTTP)
-│       ├── api/            # HTTP/SSE API server
-│       ├── store/          # Session & document state + path authorization
-│       ├── fsapi/          # Workspace & atomic file operations + OS trash
-│       ├── paths/          # Path validation, containment, atomic writes
-│       ├── search/         # Full-text search, tag extraction, wikilinks
-│       ├── markdown/       # Goldmark GFM rendering + link/tag linkification
-│       ├── typst/          # Typst binary wrapper & diagnostic parser
-│       ├── pandoc/         # Pandoc import/export wrapper
-│       ├── pty/            # Host PTY manager + VT/ANSI terminal buffer
-│       ├── toolchain/      # Host tool status & allowlisted downloader
-│       ├── watch/          # Recursive fsnotify + polling fallback hub
-│       └── host/           # Host shell & binary lookup
+├── main.go                 # Wails v3 shell, embedded Blood sidecar supervisor
+├── services/               # Native OS dialogs (DialogService) & Wails helpers
+├── backend-blood/          # Blood backend (HTTP/SSE API, fs, search, LSP, PTY, watch)
 ├── frontend/
-│   ├── src/                # SolidJS components, themes, API client
+│   ├── src/                # SolidJS components, themes, HTTP/SSE API client
 │   └── bindings/           # Generated Wails v3 TypeScript bindings
 ├── scripts/
-│   ├── install.sh          # Build + install/update (local checkout or curl)
-│   └── verify.sh           # Local verification gate
+│   ├── install.sh          # Build + install/update single binary (local checkout or curl)
+│   ├── build-blood.sh      # Build bin/littera-blood
+│   ├── hardening-smoke.sh  # Adversarial HTTP smoke test against Blood backend
+│   ├── perf-blood.sh       # Performance smoke test against Blood backend
+│   └── verify.sh           # Local verification gate (frontend + Blood + Wails shell)
 └── build/                  # Wails v3 packaging configs (Linux, Windows, macOS)
 ```
 
@@ -97,11 +89,10 @@ littera/
 ## Development Gates
 
 ```bash
-./scripts/verify.sh            # typecheck/build + go vet + race tests + perf smoke
-(cd backend-go && GOFLAGS=-mod=mod go run ./cmd/littera-perf)  # optional full perf harness
-wails3 generate bindings
-wails3 build
-wails3 package
+./scripts/verify.sh            # frontend typecheck/build + blood check/lint/test/smoke + go vet/build
+./scripts/build-blood.sh       # rebuild bin/littera-blood
+./scripts/perf-blood.sh        # Blood backend perf smoke
+./scripts/hardening-smoke.sh   # Blood backend adversarial HTTP smoke
 ```
 
 Seção de performance: consulte [`docs/performance.md`](docs/performance.md) e

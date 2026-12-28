@@ -1,0 +1,542 @@
+namespace littera
+
+// PTY sessions: poll-drain model. Snapshot calls drain available output
+// (non-blocking reads) into a vt.Terminal; the frontend's 1.5 s poll drives
+// updates. A background reader actor is a later upgrade (see README).
+
+pub struct PtySession {
+    pub id: u64,
+    pub pty: pty.Pty,
+    pub term: vt.Terminal,
+    pub generation: u64,
+    pub exited: Option<i64>,
+    pub title: str,
+    pub cols: u64,
+    pub rows: u64,
+    pub display_offset: i64,
+    pub closed: bool,
+    pub row_sigs: Vec<u64>,
+}
+
+pub fn host_shell() -> (str, Vec<str>) needs { std.sys.Fs, LocalEnv } {
+    if std.os.windows() {
+        match lookup_bin("powershell.exe") {
+            .Some(p) => return (p, ["-NoLogo"]),
+            .None => {}
+        }
+        match lookup_bin("cmd.exe") {
+            .Some(p) => return (p, []),
+            .None => return ("cmd.exe", []),
+        }
+    }
+    let sh = LocalEnv.var("SHELL") ?? ""
+    if !sh.is_empty() {
+        let exists = std.sys.Fs.exists(sh.clone()) catch { _ => false }
+        if exists { return (sh.clone(), ["-i"]) }
+        match lookup_bin(sh.clone()) {
+            .Some(p) => return (p, ["-i"]),
+            .None => {}
+        }
+    }
+    for cand in ["/bin/bash", "/bin/zsh", "/bin/sh"] {
+        let exists = std.sys.Fs.exists(cand.clone()) catch { _ => false }
+        if exists { return (cand.clone(), ["-i"]) }
+    }
+    match lookup_bin("sh") {
+        .Some(p) => (p, ["-i"]),
+        .None => ("/bin/sh", ["-i"]),
+    }
+}
+
+pub fn clamp_size(cols_in: i64, rows_in: i64) -> (u64, u64) {
+    let cols: i64 = cols_in
+    let rows: i64 = rows_in
+    if cols < 20 { cols = 20 }
+    if cols > 400 { cols = 400 }
+    if rows < 5 { rows = 5 }
+    if rows > 200 { rows = 200 }
+    (cols.to_u64(), rows.to_u64())
+}
+
+pub fn drain_session(mut s: PtySession) needs { pty.PtySys, std.os.Libc } {
+    loop {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n = s.pty.read_within(mut buf, std.time.Duration { ns: 0 }) catch { _ => break }
+        if n == 0 { break }
+        s.term.feed(buf.view_of())
+        s.generation = s.generation + 1
+    }
+    match s.pty.try_wait() {
+        .Some(status) => {
+            match status.code() {
+                .Some(c) => {
+                    if s.exited.is_none() {
+                        s.exited = .Some(c.to_i64())
+                        s.generation = s.generation + 1
+                    }
+                }
+                .None => {
+                    match status.signal() {
+                        .Some(sig) => {
+                            if s.exited.is_none() {
+                                s.exited = .Some(-1)
+                                s.generation = s.generation + 1
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn utf8_encode_cp(cp: u32) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if cp < 128 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        out.push_byte((192 + cp / 64).to_u8())
+        out.push_byte((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        out.push_byte((224 + cp / 4096).to_u8())
+        out.push_byte((128 + (cp / 64) % 64).to_u8())
+        out.push_byte((128 + cp % 64).to_u8())
+    } else {
+        out.push_byte((240 + cp / 262144).to_u8())
+        out.push_byte((128 + (cp / 4096) % 64).to_u8())
+        out.push_byte((128 + (cp / 64) % 64).to_u8())
+        out.push_byte((128 + cp % 64).to_u8())
+    }
+    out.to_str() catch { _ => " " }
+}
+
+pub fn ansi16_css(n: u64) -> str {
+    let table: Vec<str> = ["#1e1e1e", "#cd3131", "#0dbc79", "#e5e510", "#2472c8", "#bc3fbc", "#11a8cd", "#e5e5e5", "#666666", "#f14c4c", "#23d18b", "#f5f543", "#3b8eea", "#d670d6", "#29b8db", "#ffffff"]
+    match table.get_cloned(n) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+pub fn rgb_css(r: u64, g: u64, b: u64) -> str {
+    "#${hex2_of(r)}${hex2_of(g)}${hex2_of(b)}"
+}
+
+pub fn hex2_of(v: u64) -> str {
+    let s = hex_of([v.to_u8()])
+    if s.len() == 1 { "0$s" } else { s }
+}
+
+pub fn color_css(c: vt.Color) -> Option<str> {
+    match c {
+        .Default => .None,
+        .Indexed(n) => {
+            let idx: u64 = n.to_u64()
+            if idx < 16 {
+                let v = ansi16_css(idx)
+                if v.is_empty() { .None } else { .Some(v) }
+            } else if idx < 232 {
+                let m: u64 = idx - 16
+                let r: u64 = (m / 36) * 51
+                let g: u64 = ((m / 6) % 6) * 51
+                let b: u64 = (m % 6) * 51
+                .Some(rgb_css(r, g, b))
+            } else {
+                let v: u64 = 8 + (idx - 232) * 10
+                .Some(rgb_css(v, v, v))
+            }
+        }
+        .Rgb { r, g, b } => .Some(rgb_css(r.to_u64(), g.to_u64(), b.to_u64())),
+    }
+}
+
+@overflow(wrap)
+pub fn row_signature(term: vt.Terminal, row: u64, cols: u64) -> u64 {
+    let h: u64 = 1469598103934665603
+    loop (c: u64 = 0) {
+        if c >= cols { break }
+        let raw: u64 = term.cell(row, c).raw()
+        h = (h ^ raw) * 1099511628211
+        continue(c + 1)
+    }
+    h
+}
+
+pub fn snapshot_of(mut s: PtySession, known: u64) -> PtySnapshot needs { pty.PtySys, std.os.Libc } {
+    drain_session(mut s)
+    let cur = s.term.cursor()
+    let snap = PtySnapshot {
+        generation: s.generation,
+        changed: true,
+        cols: s.cols.to_i64(),
+        rows: s.rows.to_i64(),
+        cells: [],
+        changedRows: [],
+        cursorRow: cur.row.to_i64(),
+        cursorCol: cur.col.to_i64(),
+        cursorVisible: cur.visible && s.display_offset == 0,
+        exited: s.exited,
+        title: s.title.clone(),
+        displayOffset: s.display_offset,
+        scrollbackLen: s.term.scrollback_len().to_i64(),
+    }
+    if known != 0 && known == s.generation {
+        snap.changed = false
+        return snap
+    }
+    let full: bool = known == 0 || s.row_sigs.len() != s.rows
+    let cells: Vec<PtyCell> = []
+    let changed_rows: Vec<i64> = []
+    let new_sigs: Vec<u64> = []
+    for row in 0..s.rows {
+        let sig = row_signature(s.term, row, s.cols)
+        new_sigs.push(sig)
+        let changed_row: bool = full || match s.row_sigs.get_cloned(row) {
+            .Some(old) => old != sig,
+            .None => true,
+        }
+        if changed_row {
+            changed_rows.push(row.to_i64())
+            for col in 0..s.cols {
+                let cp: u32 = s.term.cell(row, col).codepoint()
+                let ch: str = if cp == 0 { " " } else { utf8_encode_cp(cp) }
+                let style = s.term.style_at(row, col)
+                let underline: bool = match style.underline {
+                    .None => false,
+                    _ => true,
+                }
+                cells.push(PtyCell {
+                    ch,
+                    fg: color_css(style.fg()),
+                    bg: color_css(style.bg()),
+                    bold: style.has_attr(vt.ATTR_BOLD),
+                    italic: style.has_attr(vt.ATTR_ITALIC),
+                    underline,
+                    inverse: style.has_attr(vt.ATTR_REVERSE),
+                    dim: style.has_attr(vt.ATTR_DIM),
+                })
+            }
+        }
+    }
+    s.row_sigs = new_sigs
+    snap.cells = cells
+    snap.changedRows = changed_rows
+    snap
+}
+
+pub fn h_pty_create(state: std.sync.Shared<std.sync.Mutex<Backend>>, ptys: std.sync.Shared<std.sync.Mutex<Vec<PtySession>>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, pty.PtySys, std.os.Libc } {
+    let cols_in: i64 = body_i64(req, "cols", 80)
+    let rows_in: i64 = body_i64(req, "rows", 24)
+    let (cols, rows) = clamp_size(cols_in, rows_in)
+    let cwd = ""
+    match body_opt_str(req, "cwd") {
+        .Some(c) => {
+            if !c.is_empty() {
+                match authorized_cp(state, c.clone()) {
+                    .Ok(cp) => cwd = cp,
+                    .Err(e) => return err_json(e.clone()),
+                }
+            }
+        }
+        .None => {}
+    }
+    let (shell, shell_args) = host_shell()
+    let opts = pty.SpawnOptions.new(pty.WinSize.new(rows.to_u16(), cols.to_u16()))
+    opts.cwd = cwd.clone()
+    let term_env = LocalEnv.var("TERM") ?? ""
+    if term_env.is_empty() {
+        opts.env = .Overlay { set: [("TERM", "xterm-256color")], unset: [] }
+    }
+    let handle = pty.Pty.spawn(shell.clone(), shell_args.clone(), opts) catch { e => return err_json(ApiError.io(io_message(e))) }
+    let id = std.sync.Shared.with_mutex(state, { mut b =>
+        b.ptySeq = b.ptySeq + 1
+        b.ptySeq
+    })
+    let session = PtySession {
+        id,
+        pty: handle,
+        term: vt.Terminal.new(rows, cols),
+        generation: 1,
+        exited: .None,
+        title: shell.clone(),
+        cols,
+        rows,
+        display_offset: 0,
+        closed: false,
+        row_sigs: [],
+    }
+    std.sync.Shared.with_mutex(ptys, { mut list =>
+        list.push(move session)
+    })
+    json_resp(IdBody { id })
+}
+
+pub fn pty_id_of(req: http.Request) -> u64 {
+    match req.param(0) {
+        .Some(r) => std.num.parse_u64(r) catch { _ => 0 },
+        .None => 0,
+    }
+}
+
+pub fn pty_find(list: Vec<PtySession>, id: u64) -> Option<u64> {
+    let idx: u64 = 0
+    for s in list.view_of() {
+        if s.id == id { return .Some(idx) }
+        idx = idx + 1
+    }
+    .None
+}
+
+pub fn h_pty_sub(state: std.sync.Shared<std.sync.Mutex<Backend>>, ptys: std.sync.Shared<std.sync.Mutex<Vec<PtySession>>>, req: http.Request) -> http.Response needs { std.sys.Fs, pty.PtySys, std.os.Libc, http.SseHub } {
+    let id = pty_id_of(req)
+    let act: str = match req.param(1) {
+        .Some(a) => a,
+        .None => "",
+    }
+    if act == "write" {
+        let data = body_str(req, "data")
+        if data.len() > 64 * 1024 {
+            return err_json(ApiError.new("invalid_query", "Input too large"))
+        }
+        return match pty_write(ptys, id, data.clone()) {
+            .Ok(_) => ok_json(),
+            .Err(e) => err_json(e.clone()),
+        }
+    }
+    if act == "key" {
+        return match pty_key(ptys, id, body_str(req, "key"), body_bool(req, "ctrl"), body_bool(req, "alt"), body_bool(req, "shift")) {
+            .Ok(ok) => json_resp(OkBody { ok }),
+            .Err(e) => err_json(e.clone()),
+        }
+    }
+    if act == "resize" {
+        let (cols, rows) = clamp_size(body_i64(req, "cols", 80), body_i64(req, "rows", 24))
+        return match pty_resize(ptys, id, cols, rows) {
+            .Ok(_) => ok_json(),
+            .Err(e) => err_json(e.clone()),
+        }
+    }
+    if act == "snapshot" {
+        let known_q = query_param(req.query(), "known")
+        let known: u64 = body_u64(req, "known", 0)
+        if !known_q.is_empty() {
+            known = std.num.parse_u64(known_q.clone()) catch { _ => known }
+        }
+        return match pty_snapshot(ptys, id, known) {
+            .Ok(snap) => json_resp(snap),
+            .Err(e) => err_json(e.clone()),
+        }
+    }
+    if act == "scroll" {
+        let lines: i64 = body_i64(req, "lines", 0)
+        let lq = query_param(req.query(), "lines")
+        if lines == 0 && !lq.is_empty() {
+            lines = std.num.parse_i64(lq.clone()) catch { _ => 0 }
+        }
+        return match pty_scroll(ptys, id, lines) {
+            .Ok(_) => ok_json(),
+            .Err(e) => err_json(e.clone()),
+        }
+    }
+    if act == "close" || act.is_empty() {
+        pty_close(ptys, id)
+        return ok_json()
+    }
+    err_json(ApiError.new("missing", "unknown pty action"))
+}
+
+pub fn pty_write(ptys: std.sync.Shared<std.sync.Mutex<Vec<PtySession>>>, id: u64, data: str) -> Result<(), ApiError> needs { pty.PtySys, std.os.Libc } {
+    std.sync.Shared.with_mutex(ptys, { mut list =>
+        let found: bool = false
+        let failed: bool = false
+        for s in mut list {
+            if s.id == id {
+                found = true
+                if s.closed {
+                    failed = true
+                } else {
+                    let _w = s.pty.write_all(data.clone()) catch { _ => failed = true }
+                }
+            }
+        }
+        if !found {
+            err_result(ApiError.new("missing", "Unknown terminal"))
+        } else if failed {
+            err_result(ApiError.new("missing", "Terminal closed"))
+        } else {
+            .Ok(())
+        }
+    })
+}
+
+pub fn pty_resize(ptys: std.sync.Shared<std.sync.Mutex<Vec<PtySession>>>, id: u64, cols: u64, rows: u64) -> Result<(), ApiError> needs { pty.PtySys, std.os.Libc } {
+    std.sync.Shared.with_mutex(ptys, { mut list =>
+        let found: bool = false
+        let failed: bool = false
+        for s in mut list {
+            if s.id == id {
+                found = true
+                if s.closed {
+                    failed = true
+                } else {
+                    s.pty.resize(pty.WinSize.new(rows.to_u16(), cols.to_u16())) catch { _ => failed = true }
+                    s.term.resize(rows, cols)
+                    s.cols = cols
+                    s.rows = rows
+                    s.row_sigs = []
+                    s.generation = s.generation + 1
+                }
+            }
+        }
+        if !found {
+            err_result(ApiError.new("missing", "Unknown terminal"))
+        } else if failed {
+            err_result(ApiError.new("missing", "Terminal closed"))
+        } else {
+            .Ok(())
+        }
+    })
+}
+
+pub fn pty_snapshot(ptys: std.sync.Shared<std.sync.Mutex<Vec<PtySession>>>, id: u64, known: u64) -> Result<PtySnapshot, ApiError> needs { pty.PtySys, std.os.Libc } {
+    std.sync.Shared.with_mutex(ptys, { mut list =>
+        let result: Result<PtySnapshot, ApiError> = err_result(ApiError.new("missing", "Unknown terminal"))
+        for s in mut list {
+            if s.id == id && !s.closed {
+                result = .Ok(snapshot_of(mut s, known))
+            }
+        }
+        result
+    })
+}
+
+pub fn pty_scroll(ptys: std.sync.Shared<std.sync.Mutex<Vec<PtySession>>>, id: u64, lines: i64) -> Result<(), ApiError> {
+    std.sync.Shared.with_mutex(ptys, { mut list =>
+        let found: bool = false
+        for s in mut list {
+            if s.id == id {
+                found = true
+                if lines == 0 {
+                    s.display_offset = 0
+                } else {
+                    let delta: i64 = if lines > 1000000 { 1000000 } else if lines < -1000000 { -1000000 } else { lines }
+                    let off: i64 = s.display_offset.saturating_add(delta)
+                    if off < 0 { off = 0 }
+                    let max_off: i64 = s.term.scrollback_len().to_i64()
+                    if off > max_off { off = max_off }
+                    s.display_offset = off
+                }
+                s.generation = s.generation + 1
+            }
+        }
+        if found { .Ok(()) } else { err_result(ApiError.new("missing", "Unknown terminal")) }
+    })
+}
+
+pub fn pty_close(ptys: std.sync.Shared<std.sync.Mutex<Vec<PtySession>>>, id: u64) needs { pty.PtySys, std.os.Libc } {
+    std.sync.Shared.with_mutex(ptys, { mut list =>
+        for s in mut list {
+            if s.id == id && !s.closed {
+                s.closed = true
+                s.pty.signal(.Terminate) catch { _ => () }
+            }
+        }
+    })
+}
+
+pub fn key_sequence(key: str, shift: bool) -> Option<str> {
+    if key == "Enter" { return .Some("\r") }
+    if key == "Tab" {
+        if shift { return .Some("\u{1b}[Z") }
+        return .Some("\t")
+    }
+    if key == "Backspace" { return .Some("\u{7f}") }
+    if key == "Escape" { return .Some("\u{1b}") }
+    if key == "Up" { return .Some("\u{1b}[A") }
+    if key == "Down" { return .Some("\u{1b}[B") }
+    if key == "Right" { return .Some("\u{1b}[C") }
+    if key == "Left" { return .Some("\u{1b}[D") }
+    if key == "Home" { return .Some("\u{1b}[H") }
+    if key == "End" { return .Some("\u{1b}[F") }
+    if key == "PageUp" { return .Some("\u{1b}[5~") }
+    if key == "PageDown" { return .Some("\u{1b}[6~") }
+    if key == "Insert" { return .Some("\u{1b}[2~") }
+    if key == "Delete" { return .Some("\u{1b}[3~") }
+    let fkeys: Vec<(str, str)> = [
+        ("F1", "\u{1b}OP"), ("F2", "\u{1b}OQ"), ("F3", "\u{1b}OR"), ("F4", "\u{1b}OS"),
+        ("F5", "\u{1b}[15~"), ("F6", "\u{1b}[17~"), ("F7", "\u{1b}[18~"), ("F8", "\u{1b}[19~"),
+        ("F9", "\u{1b}[20~"), ("F10", "\u{1b}[21~"), ("F11", "\u{1b}[23~"), ("F12", "\u{1b}[24~"),
+    ]
+    for (name, seq) in fkeys {
+        if name == key { return .Some(seq.clone()) }
+    }
+    if key.len() == 1 { return .Some(key.clone()) }
+    .None
+}
+
+pub fn pty_key(ptys: std.sync.Shared<std.sync.Mutex<Vec<PtySession>>>, id: u64, key: str, ctrl: bool, alt: bool, shift: bool) -> Result<bool, ApiError> needs { pty.PtySys, std.os.Libc } {
+    let seq = key_sequence(key.clone(), shift)
+    match seq {
+        .None => err_result(ApiError.new("invalid_query", "Unknown key: $key")),
+        .Some(s0) => {
+            let seq2 = s0.clone()
+            if ctrl && seq2.len() == 1 {
+                let c: u8 = byte_at(seq2.clone(), 0)
+                if c >= 97u8 && c <= 122u8 {
+                    seq2 = bytes_to_str([c - 96u8])
+                } else if c >= 65u8 && c <= 90u8 {
+                    seq2 = bytes_to_str([c - 64u8])
+                }
+            }
+            if alt { seq2 = "\u{1b}$seq2" }
+            match pty_write(ptys, id, seq2.clone()) {
+                .Ok(_) => .Ok(true),
+                .Err(e) => .Err(e),
+            }
+        }
+    }
+}
+
+pub fn bytes_to_str(bytes: [u8]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for idx in 0..bytes.len {
+        b.push_byte(bytes[idx])
+    }
+    b.to_str() catch { _ => "" }
+}
+
+pub fn pty_reader_actor(move state: std.sync.Shared<std.sync.Mutex<Backend>>, move ptys: std.sync.Shared<std.sync.Mutex<Vec<PtySession>>>) needs { http.SseHub, std.sys.Clock, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        let changed: Vec<(u64, u64)> = std.sync.Shared.with_mutex(ptys, { mut list =>
+            let ch: Vec<(u64, u64)> = []
+            for s in mut list {
+                if s.closed { continue }
+                let before = s.generation
+                drain_session(mut s)
+                if s.generation != before {
+                    ch.push((s.id, s.generation))
+                }
+            }
+            ch
+        })
+        if !changed.is_empty() {
+            let wins = all_windows(state)
+            for (sid, gen) in changed {
+                let frame = http.SseFrame { event: "pty-change", data: "{\"id\":$sid,\"generation\":$gen}" }
+                for w in wins.clone() {
+                    let _n = http.SseHub.publish("events:$w", frame.clone())
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 30_000_000 })
+    }
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex_with(move ptys) { move sessions =>
+        for s in move sessions {
+            let _st = s.pty.kill_and_close()
+        }
+    }
+}

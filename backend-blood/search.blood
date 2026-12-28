@@ -1,0 +1,1373 @@
+namespace littera
+
+pub struct WalkedFile {
+    pub path: str,
+    pub name: str,
+    pub size: u64,
+}
+
+pub fn try_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) catch { _ => return .None }
+    .Some(s)
+}
+
+pub fn try_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let t = std.sys.Fs.read_text(path) catch { _ => return .None }
+    .Some(t)
+}
+
+pub fn is_bib_like(p: str) -> bool {
+    has_suffix_fold(p, ".bib") || has_suffix_fold(p, ".yml") || has_suffix_fold(p, ".yaml") || has_suffix_fold(p, ".json")
+}
+
+pub fn is_search_note(p: str) -> bool {
+    is_note_path(p) || is_bib_like(p)
+}
+
+// Iterative workspace walk: skips dotfiles/ignored dirs/symlinks.
+pub fn walk_files(root: str, max_files: u64) -> (Vec<WalkedFile>, bool) needs { std.sys.Fs } {
+    let out: Vec<WalkedFile> = []
+    let truncated: bool = false
+    let visited: u64 = 0
+    let stack: Vec<str> = [root.clone()]
+    loop (sp: u64 = 0) {
+        if stack.is_empty() { break }
+        let dir = stack.pop() catch { _ => break }
+        let entries = std.sys.Fs.list(dir.clone()) catch { _ => Vec.new() }
+        for ent in entries {
+            if truncated { break }
+            visited = visited + 1
+            if visited > 100000 || out.len() >= max_files {
+                truncated = true
+                break
+            }
+            if ent.kind == .Symlink { continue }
+            let name = ent.name.clone()
+            if is_ignored_dir(name.clone()) { continue }
+            let full = std.path.join(dir.clone(), name.clone())
+            if ent.kind == .Dir {
+                stack.push(full)
+                continue
+            }
+            if !is_search_note(full.clone()) { continue }
+            let info = std.sys.Fs.stat(full.clone()) catch { _ => continue }
+            out.push(WalkedFile { path: full, name: name.clone(), size: info.len })
+        }
+        continue(sp + 1)
+    }
+    (out, truncated)
+}
+
+pub fn rune_count(s: str) -> u64 {
+    let b: [u8] = s
+    let count: u64 = 0
+    for idx in 0..b.len {
+        let c: u8 = b[idx]
+        if c < 128u8 || c >= 192u8 { count = count + 1 }
+    }
+    count
+}
+
+pub fn take_runes(s: str, max: u64) -> str {
+    let b: [u8] = s
+    let seen: u64 = 0
+    let cut: u64 = b.len
+    for idx in 0..b.len {
+        let c: u8 = b[idx]
+        if c < 128u8 || c >= 192u8 {
+            seen = seen + 1
+            if seen > max {
+                cut = idx
+                break
+            }
+        }
+    }
+    if cut >= b.len { s.clone() } else { s[0..cut].clone() }
+}
+
+pub fn byte_at(s: str, i: u64) -> u8 {
+    let b: [u8] = s
+    if i < b.len { b[i] } else { 0u8 }
+}
+
+pub fn is_word_byte(c: u8) -> bool {
+    c == 95u8 || c == 45u8 || (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c > 127u8
+}
+
+pub fn slice_str(s: str, lo: u64, hi: u64) -> str {
+    let b: [u8] = s
+    let l: u64 = if lo > b.len { b.len } else { lo }
+    let h: u64 = if hi > b.len { b.len } else { hi }
+    if l >= h { return "" }
+    let lo_c = s.floor_char_boundary(l)
+    let hi_c = s.floor_char_boundary(h)
+    if lo_c >= hi_c { return "" }
+    s[lo_c..hi_c].clone()
+}
+
+pub fn frontmatter_block(text: str) -> Option<str> {
+    let lines = text.split("\n")
+    if lines.is_empty() { return .None }
+    let first = match lines.get_cloned(0) {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    if first.trim() != "---" { return .None }
+    let end: u64 = first.len() + 1
+    for idx in 1..lines.len() {
+        match lines.get_cloned(idx) {
+            .Some(ln) => {
+                end = end + ln.len() + 1
+                let t = ln.trim()
+                if t == "---" || t == "..." {
+                    return .Some(slice_str(text.clone(), 0, end))
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+pub fn scan_line_tags(line: str, mut seen: Set<str>, mut counts: Map<str, i64>) {
+    let b: [u8] = line
+    let _i: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= b.len { break }
+        if b[i] != 35u8 {
+            continue(i + 1)
+        }
+        if i > 0 && is_word_byte(b[i - 1]) {
+            continue(i + 1)
+        }
+        let j_end: u64 = i + 1
+        loop (j: u64 = i + 1) {
+            if j >= b.len { break }
+            let c: u8 = b[j]
+            if !(is_word_byte(c) || c == 47u8) { break }
+            j_end = j + 1
+            continue(j + 1)
+        }
+        let j: u64 = j_end
+        if j > i + 1 {
+            let raw = slice_str(line.clone(), i + 1, j)
+            let tag = "#${std.text.lower(raw.clone())}"
+            let digits = is_all_digits(raw.clone())
+            if !digits && !seen.contains(tag.clone()) {
+                seen.insert(tag.clone())
+                let cur = counts.get_cloned(tag.clone())
+                match cur {
+                    .Some(n) => { counts.insert(tag.clone(), n + 1) }
+                    .None => { counts.insert(tag.clone(), 1) }
+                }
+            }
+        }
+        continue(if j > i { j } else { i + 1 })
+    }
+}
+
+pub fn strip_hashes(s: str) -> str {
+    let b: [u8] = s
+    let lo: u64 = 0
+    let hi: u64 = b.len
+    loop (l2: u64 = lo) {
+        if l2 < hi && b[l2] == 35u8 {
+            lo = l2 + 1
+            continue(l2 + 1)
+        }
+        break
+    }
+    loop (h2: u64 = hi) {
+        if h2 > lo && b[h2 - 1] == 35u8 {
+            hi = h2 - 1
+            continue(h2 - 1)
+        }
+        break
+    }
+    slice_str(s.clone(), lo, hi)
+}
+
+pub fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b: [u8] = s
+    for idx in 0..b.len {
+        let c: u8 = b[idx]
+        if c < 48u8 || c > 57u8 { return false }
+    }
+    true
+}
+
+pub fn file_has_tag(text: str, tag: str) -> bool {
+    let t = tag.trim().clone()
+    t = t.trim_matches("#")
+    if t.is_empty() { return true }
+    let lower = std.text.lower(text.clone())
+    let needle = "#${std.text.lower(t.clone())}"
+    let nb: [u8] = needle.clone()
+    let lb: [u8] = lower.clone()
+    let start: u64 = 0
+    loop (start: u64 = start) {
+        if start > lb.len { break }
+        let found = lower.find_from(needle.clone(), start) catch { _ => return frontmatter_has_tag(text.clone(), t.clone()) }
+        let after: u64 = found + nb.len
+        if after >= lb.len { return true }
+        if !is_word_byte(lb[after]) { return true }
+        continue(found + 1)
+    }
+    frontmatter_has_tag(text.clone(), t.clone())
+}
+
+fn frontmatter_has_tag(text: str, t: str) -> bool {
+    match frontmatter_block(text.clone()) {
+        .None => false,
+        .Some(block) => {
+            let target = std.text.lower(t.clone())
+            let in_tags: bool = false
+            for ln in block.split("\n") {
+                let tr = ln.trim()
+                let low = std.text.lower(tr.clone())
+                if low.starts_with("tags:") || low.starts_with("tag:") {
+                    in_tags = true
+                    let colon = tr.find(":") catch { _ => continue }
+                    let val = tr[colon + 1..tr.len()].clone()
+                    for w in split_words(std.text.lower(val)) {
+                        if w == target { return true }
+                    }
+                    continue
+                }
+                if in_tags {
+                    if tr.starts_with("-") {
+                        for w in split_words(std.text.lower(tr[1..tr.len()].clone())) {
+                            if w == target { return true }
+                        }
+                    } else if !tr.is_empty() && !tr.starts_with("#") {
+                        in_tags = false
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+pub fn split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b: [u8] = s
+    for idx in 0..b.len {
+        let c: u8 = b[idx]
+        if is_word_byte(c) {
+            cur.push_byte(c)
+        } else {
+            if cur.len() > 0 {
+                out.push(cur.to_str() catch { _ => "" })
+                cur = std.bytes.Bytes.new()
+            }
+        }
+    }
+    if cur.len() > 0 {
+        out.push(cur.to_str() catch { _ => "" })
+    }
+    out
+}
+
+pub struct QueryTerm {
+    pub text: str,
+    pub neg: bool,
+}
+
+pub struct ParsedQuery {
+    pub groups: Vec<Vec<QueryTerm>>,
+}
+
+struct QState {
+    cur: Vec<QueryTerm>,
+    tok: std.bytes.Bytes,
+    neg: bool,
+    in_quotes: bool,
+}
+
+fn q_flush(mut st: QState, case_sensitive: bool) {
+    let t = st.tok.to_str() catch { _ => "" }
+    st.tok = std.bytes.Bytes.new()
+    if t.is_empty() { return }
+    let text: str = if case_sensitive { t } else { std.text.lower(t.clone()) }
+    let neg_now: bool = st.neg
+    st.neg = false
+    st.cur.push(QueryTerm { text, neg: neg_now })
+}
+
+fn q_push_group(mut st: QState, mut pq: ParsedQuery, case_sensitive: bool) {
+    q_flush(mut st, case_sensitive)
+    if !st.cur.is_empty() {
+        pq.groups.push(st.cur.clone())
+    }
+    st.cur = []
+    st.neg = false
+}
+
+pub fn parse_query(q: str, case_sensitive: bool) -> ParsedQuery {
+    let pq = ParsedQuery { groups: [] }
+    let st = QState { cur: [], tok: std.bytes.Bytes.new(), neg: false, in_quotes: false }
+    let b: [u8] = q
+    for idx in 0..b.len {
+        let c: u8 = b[idx]
+        if c == 34u8 {
+            if st.in_quotes {
+                q_flush(mut st, case_sensitive)
+                st.in_quotes = false
+            } else {
+                if st.tok.len() > 0 { q_flush(mut st, case_sensitive) }
+                st.in_quotes = true
+            }
+            continue
+        }
+        if c == 124u8 && !st.in_quotes {
+            q_push_group(mut st, mut pq, case_sensitive)
+            continue
+        }
+        if (c == 32u8 || c == 9u8) && !st.in_quotes {
+            q_flush(mut st, case_sensitive)
+            continue
+        }
+        if c == 45u8 && !st.in_quotes && st.tok.len() == 0 {
+            st.neg = true
+            continue
+        }
+        st.tok.push_byte(c)
+    }
+    q_flush(mut st, case_sensitive)
+    q_push_group(mut st, mut pq, case_sensitive)
+    let out: Vec<Vec<QueryTerm>> = []
+    for g in pq.groups.clone() {
+        let has_pos: bool = false
+        for t in g.clone() {
+            if !t.neg { has_pos = true }
+        }
+        if has_pos { out.push(g.clone()) }
+    }
+    ParsedQuery { groups: out }
+}
+
+pub fn match_line(pq: ParsedQuery, line: str) -> (bool, i64, i64) {
+    for g in pq.groups.clone() {
+        let ok: bool = true
+        let hi: i64 = -1
+        let hl: i64 = 0
+        for t in g.clone() {
+            let found = line.find(t.text.clone()) catch { _ => line.len() + 1 }
+            if t.neg {
+                if found <= line.len() {
+                    ok = false
+                    break
+                }
+                continue
+            }
+            if found > line.len() {
+                ok = false
+                break
+            }
+            if hi < 0 {
+                hi = found.to_i64()
+                hl = t.text.len().to_i64()
+            }
+        }
+        if ok { return (true, hi, hl) }
+    }
+    (false, 0, 0)
+}
+
+pub struct SearchArgs {
+    pub root: str,
+    pub query: str,
+    pub caseSensitive: bool,
+    pub useRegex: bool,
+    pub dirFilter: str,
+    pub tagFilter: str,
+    pub window: str,
+}
+
+fn search_register(state: std.sync.Shared<std.sync.Mutex<Backend>>, window: str) -> u64 {
+    let win = window_or_main(window.clone())
+    std.sync.Shared.with_mutex(state, { mut b =>
+        b.searchSeq = b.searchSeq + 1
+        let gen: u64 = b.searchSeq
+        b.searchGens.insert(win.clone(), gen)
+        gen
+    })
+}
+
+pub fn search_cancel(state: std.sync.Shared<std.sync.Mutex<Backend>>, window: str) {
+    let win = window_or_main(window.clone())
+    std.sync.Shared.with_mutex(state, { mut b =>
+        b.searchGens.insert(win.clone(), 0)
+    })
+}
+
+fn search_cancelled(state: std.sync.Shared<std.sync.Mutex<Backend>>, window: str, gen: u64) -> bool {
+    let win = window_or_main(window.clone())
+    let cur = std.sync.Shared.with_mutex(state, { b => b.searchGens.get_cloned(win.clone()) })
+    match cur {
+        .Some(g) => g != gen,
+        .None => true,
+    }
+}
+
+struct SearchChunkJob {
+    paths: Vec<str>,
+    query: str,
+    case_sensitive: bool,
+    use_regex: bool,
+    tag: str,
+}
+
+struct SearchChunkResult {
+    matches: Vec<SearchMatch>,
+    files_searched: i64,
+    capped: bool,
+}
+
+fn search_chunk(job: SearchChunkJob) -> SearchChunkResult needs { std.sys.Fs } {
+    let matches: Vec<SearchMatch> = []
+    let files_searched: i64 = 0
+    let capped: bool = false
+    let query = job.query.clone()
+    let folded_q: str = if !job.case_sensitive && job.use_regex { query.clone() } else if !job.case_sensitive { std.text.lower(query.clone()) } else { query.clone() }
+    let matcher: Option<regex.Matcher> = .None
+    if job.use_regex && !query.is_empty() {
+        let pat: str = if job.case_sensitive { query.clone() } else { "(?i)${query}" }
+        let m = regex.Matcher.compile(pat.clone(), regex.CompileOptions {}) catch { _ =>
+            return SearchChunkResult { matches, files_searched, capped }
+        }
+        matcher = .Some(m)
+    }
+    let pq = parse_query(query.clone(), job.case_sensitive)
+    for path in job.paths {
+        if matches.len() >= 1000 {
+            capped = true
+            break
+        }
+        let text = match try_read_text(path.clone()) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        if !job.tag.is_empty() && !file_has_tag(text.clone(), job.tag.clone()) { continue }
+        files_searched = files_searched + 1
+        let name = base_name(path.clone())
+        if folded_q.is_empty() {
+            let first_line = (text.find("\n") catch { _ => text.len() })
+            let fl = slice_str(text.clone(), 0, first_line)
+            matches.push(SearchMatch { path: path.clone(), name: name.clone(), lineNumber: 1, lineText: fl, charStart: 0, charLen: 0 })
+            if matches.len() >= 1000 {
+                capped = true
+                break
+            }
+            continue
+        }
+        let line_no: i64 = 0
+        for line0 in text.split("\n") {
+            line_no = line_no + 1
+            let line = line0.clone()
+            let found: bool = false
+            let cs: i64 = 0
+            let cl: i64 = 0
+            match matcher.clone() {
+                .Some(m) => {
+                    match regex.find(m, line.clone()) {
+                        .Some(sp) => {
+                            found = true
+                            cs = rune_count(slice_str(line.clone(), 0, sp.lo)).to_i64()
+                            cl = rune_count(slice_str(line.clone(), sp.lo, sp.hi)).to_i64()
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {
+                    let hay: str = if job.case_sensitive { line.clone() } else { std.text.lower(line.clone()) }
+                    let (ok, hi, hl) = match_line(pq.clone(), hay.clone())
+                    if ok {
+                        found = true
+                        let hpos: u64 = if hi < 0 { 0 } else { hi.to_u64() }
+                        let hlen: u64 = if hl < 0 { 0 } else { hl.to_u64() }
+                        cs = rune_count(slice_str(hay.clone(), 0, hpos)).to_i64()
+                        cl = rune_count(slice_str(hay.clone(), hpos, hpos + hlen)).to_i64()
+                    }
+                }
+            }
+            if found {
+                matches.push(SearchMatch {
+                    path: path.clone(), name: name.clone(), lineNumber: line_no,
+                    lineText: take_runes(line.clone(), 1000), charStart: cs, charLen: cl,
+                })
+                if matches.len() >= 1000 {
+                    capped = true
+                    break
+                }
+            }
+        }
+    }
+    SearchChunkResult { matches, files_searched, capped }
+}
+
+pub fn search_workspace(state: std.sync.Shared<std.sync.Mutex<Backend>>, args: SearchArgs) -> Result<SearchResponse, ApiError> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let start_ns: u64 = std.sys.Clock.now()
+    let root = match authorized_cp(state, args.root.clone()) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    let regex_ok: bool = args.useRegex && !args.query.is_empty()
+    if regex_ok {
+        let pat: str = if args.caseSensitive { args.query.clone() } else { "(?i)${args.query}" }
+        let _compiled = regex.Matcher.compile(pat.clone(), regex.CompileOptions {}) catch { _ => return err_result(ApiError.new("invalid_query", "Invalid pattern: $pat")) }
+    }
+    let tag = strip_hashes(args.tagFilter.trim().clone())
+    let folded_q: str = if !args.caseSensitive && args.useRegex { args.query.clone() } else if !args.caseSensitive { std.text.lower(args.query.clone()) } else { args.query.clone() }
+    if folded_q.is_empty() && tag.is_empty() {
+        return .Ok(SearchResponse { matches: [], filesSearched: 0, truncated: false, elapsedMs: 0 })
+    }
+    let win = window_or_main(args.window.clone())
+    let gen = search_register(state, win.clone())
+    let (files, walk_trunc) = walk_files(root.clone(), 10000)
+    let truncated: bool = walk_trunc
+    let paths: Vec<str> = []
+    for wf in files {
+        if wf.size > 5 * 1024 * 1024 { continue }
+        if !args.dirFilter.is_empty() {
+            let rel = std.path.relative(root.clone(), wf.path.clone())
+            if !rel.contains(args.dirFilter.clone()) { continue }
+        }
+        paths.push(wf.path.clone())
+    }
+    let chunk_size: u64 = 32
+    let chunks: Vec<SearchChunkJob> = []
+    let ci: u64 = 0
+    while ci < paths.len() {
+        let hi = if ci + chunk_size < paths.len() { ci + chunk_size } else { paths.len() }
+        let cpaths: Vec<str> = []
+        for j in ci..hi {
+            match paths.get_cloned(j) {
+                .Some(p) => cpaths.push(p),
+                .None => {}
+            }
+        }
+        chunks.push(SearchChunkJob { paths: cpaths, query: args.query.clone(), case_sensitive: args.caseSensitive, use_regex: args.useRegex, tag: tag.clone() })
+        ci = hi
+    }
+    let matches: Vec<SearchMatch> = []
+    let files_searched: i64 = 0
+    let batch_chunks: u64 = 8
+    let offset: u64 = 0
+    while offset < chunks.len() {
+        if search_cancelled(state, win.clone(), gen) {
+            truncated = true
+            break
+        }
+        let hi = if offset + batch_chunks < chunks.len() { offset + batch_chunks } else { chunks.len() }
+        let batch: Vec<SearchChunkJob> = []
+        for j in offset..hi {
+            match chunks.get_cloned(j) {
+                .Some(c) => batch.push(c),
+                .None => {}
+            }
+        }
+        let results = std.tasks.par_map(batch, { job => search_chunk(job) })
+        let stop: bool = false
+        for res in results {
+            for m in res.matches {
+                matches.push(m.clone())
+                if matches.len() >= 1000 {
+                    truncated = true
+                    stop = true
+                    break
+                }
+            }
+            files_searched = files_searched + res.files_searched
+            if res.capped {
+                truncated = true
+                stop = true
+            }
+            if stop { break }
+        }
+        if stop { break }
+        offset = hi
+    }
+    let end_ns = std.sys.Clock.now()
+    let elapsed: i64 = if end_ns > start_ns { ((end_ns - start_ns) / 1_000_000).to_i64() } else { 0 }
+    .Ok(SearchResponse { matches, filesSearched: files_searched, truncated, elapsedMs: elapsed })
+}
+
+pub fn extract_tags(root: str) -> Vec<TagCount> needs { std.sys.Fs, std.tasks.Tasks } {
+    let (files, _) = walk_files(root.clone(), 10000)
+    let paths: Vec<str> = []
+    for wf in files {
+        if (is_note_path(wf.path.clone()) || is_typst_path(wf.path.clone())) && wf.size <= 5 * 1024 * 1024 {
+            paths.push(wf.path.clone())
+        }
+    }
+    extract_tags_from_files(paths.clone())
+}
+
+pub fn tags_of_file(path: str) -> Vec<TagCount> needs { std.sys.Fs } {
+    let text = match try_read_text(path.clone()) {
+        .Some(t) => t,
+        .None => return [],
+    }
+    let counts: Map<str, i64> = Map.new()
+    let seen: Set<str> = Set.new()
+    let in_fence: bool = false
+    for line0 in text.split("\n") {
+        let tr = line0.clone().trim()
+        if tr.starts_with("```") || tr.starts_with("~~~") {
+            in_fence = !in_fence
+            continue
+        }
+        if in_fence { continue }
+        scan_line_tags(line0.clone(), mut seen, mut counts)
+    }
+    let out: Vec<TagCount> = []
+    for k in counts.keys_view() {
+        match counts.get_cloned(k.clone()) {
+            .Some(n) => out.push(TagCount { tag: k.clone(), count: n }),
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn merge_tag_counts(mut counts: Map<str, i64>, tags: Vec<TagCount>) {
+    for tc in tags {
+        match counts.get_cloned(tc.tag.clone()) {
+            .Some(prev) => counts.insert(tc.tag.clone(), prev + tc.count),
+            .None => counts.insert(tc.tag.clone(), tc.count),
+        }
+    }
+}
+
+pub fn extract_tags_from_files(paths: Vec<str>) -> Vec<TagCount> needs { std.sys.Fs, std.tasks.Tasks } {
+    let counts: Map<str, i64> = Map.new()
+    if paths.len() > 1 {
+        let groups = std.tasks.par_map_dynamic(paths.clone(), 8, { p => tags_of_file(p.clone()) })
+        for group in groups {
+            merge_tag_counts(mut counts, group)
+        }
+    } else {
+        for p in paths {
+            merge_tag_counts(mut counts, tags_of_file(p.clone()))
+        }
+    }
+    let out: Vec<TagCount> = []
+    for k in counts.keys_view() {
+        let c = counts.get_cloned(k.clone())
+        match c {
+            .Some(n) => out.push(TagCount { tag: k.clone(), count: n }),
+            .None => {}
+        }
+    }
+    out.sort_by({ a, b =>
+        if a.count != b.count {
+            if a.count > b.count { .Less } else { .Greater }
+        } else {
+            str_cmp(a.tag.clone(), b.tag.clone())
+        }
+    })
+    out
+}
+
+pub fn scan_workspace_files(root: str) -> (FileListResponse, Vec<str>) needs { std.sys.Fs } {
+    let (walked, trunc) = walk_files(root.clone(), 5000)
+    let files: Vec<FileListEntry> = []
+    let notes: Vec<str> = []
+    for wf in walked {
+        files.push(FileListEntry { name: wf.name.clone(), path: wf.path.clone() })
+        if (is_note_path(wf.path.clone()) || is_typst_path(wf.path.clone())) && wf.size <= 5 * 1024 * 1024 {
+            notes.push(wf.path.clone())
+        }
+    }
+    files.sort_by({ a, b => str_cmp(a.path.clone(), b.path.clone()) })
+    (FileListResponse { files, truncated: trunc }, notes)
+}
+
+pub fn first_heading(text: str) -> str {
+    let in_fence: bool = false
+    for line0 in text.split("\n") {
+        let tr = line0.clone().trim()
+        if tr.starts_with("```") || tr.starts_with("~~~") {
+            in_fence = !in_fence
+            continue
+        }
+        if in_fence { continue }
+        if tr.starts_with("# ") {
+            return tr[2..tr.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+pub fn collect_file_tags(text: str) -> Vec<str> {
+    let counts: Map<str, i64> = Map.new()
+    let seen: Set<str> = Set.new()
+    let in_fence: bool = false
+    for line0 in text.split("\n") {
+        let tr = line0.clone().trim()
+        if tr.starts_with("```") || tr.starts_with("~~~") {
+            in_fence = !in_fence
+            continue
+        }
+        if in_fence { continue }
+        scan_line_tags(line0.clone(), mut seen, mut counts)
+    }
+    let out: Vec<str> = []
+    for k in counts.keys_view() {
+        out.push(k.clone())
+    }
+    out.sort_by({ a, b => str_cmp(a.clone(), b.clone()) })
+    out
+}
+
+pub fn collect_link_targets(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let in_fence: bool = false
+    for line0 in text.split("\n") {
+        let line = line0.clone()
+        let tr = line.trim()
+        if tr.starts_with("```") || tr.starts_with("~~~") {
+            in_fence = !in_fence
+            continue
+        }
+        if in_fence { continue }
+        let lb: [u8] = line.clone()
+        let _i: u64 = 0
+        loop (i: u64 = 0) {
+            if i + 1 >= lb.len { break }
+            let bang: bool = lb[i] == 33u8 && i + 2 < lb.len && lb[i + 1] == 91u8 && lb[i + 2] == 91u8
+            let plain: bool = lb[i] == 91u8 && lb[i + 1] == 91u8
+            if !bang && !plain {
+                continue(i + 1)
+            }
+            let open_len: u64 = if bang { 3 } else { 2 }
+            let rest = slice_str(line.clone(), i + open_len, line.len())
+            let close_rel = (rest.find("]]") catch { _ => break })
+            let inner = slice_str(rest.clone(), 0, close_rel)
+            let target = inner.clone()
+            let pipe = (target.find("|") catch { _ => target.len() })
+            if pipe < target.len() { target = slice_str(target.clone(), 0, pipe) }
+            let hash = (target.find("#") catch { _ => target.len() })
+            if hash < target.len() { target = slice_str(target.clone(), 0, hash) }
+            let stem = std.text.lower(target.trim().clone())
+            if !stem.is_empty() && !seen.contains(stem.clone()) {
+                seen.insert(stem.clone())
+                out.push(stem.clone())
+            }
+            continue(i + open_len + close_rel + 2)
+        }
+    }
+    out
+}
+
+struct GraphRec {
+    path: str,
+    name: str,
+    stem: str,
+    title: str,
+    tags: Vec<str>,
+    links: Vec<str>,
+}
+
+fn graph_rec_of_file(wf: WalkedFile) -> Option<GraphRec> needs { std.sys.Fs } {
+    let text = match try_read_text(wf.path.clone()) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let stem0 = note_stem(wf.name.clone())
+    let heading = first_heading(text.clone())
+    let title: str = if heading.is_empty() { stem0.clone() } else { heading }
+    .Some(GraphRec {
+        path: wf.path.clone(), name: wf.name.clone(), stem: std.text.lower(stem0.clone()),
+        title, tags: collect_file_tags(text.clone()), links: collect_link_targets(text.clone()),
+    })
+}
+
+pub fn build_graph(root: str) -> GraphResponse needs { std.sys.Fs, std.tasks.Tasks } {
+    let (walked, walk_trunc) = walk_files(root.clone(), 2000)
+    let truncated: bool = walk_trunc
+    let candidates: Vec<WalkedFile> = []
+    for wf in walked {
+        if !is_search_note(wf.path.clone()) { continue }
+        if wf.size > 2 * 1024 * 1024 { continue }
+        candidates.push(wf.clone())
+    }
+    let files: Vec<GraphRec> = []
+    if candidates.len() > 1 {
+        let mapped = std.tasks.par_map_dynamic(candidates, 4, { wf => graph_rec_of_file(wf) })
+        for rec in mapped {
+            match rec {
+                .Some(r) => files.push(r.clone()),
+                .None => {}
+            }
+        }
+    } else {
+        for wf in candidates {
+            match graph_rec_of_file(wf) {
+                .Some(r) => files.push(r.clone()),
+                .None => {}
+            }
+        }
+    }
+    let by_stem: Map<str, str> = Map.new()
+    for f in files.clone() {
+        if !by_stem.contains(f.stem.clone()) {
+            by_stem.insert(f.stem.clone(), f.path.clone())
+        }
+    }
+    let nodes: Vec<GraphNode> = []
+    let links: Vec<GraphLink> = []
+    let seen_link: Set<str> = Set.new()
+    for f in files {
+        nodes.push(GraphNode { path: f.path.clone(), name: f.name.clone(), title: f.title.clone(), tags: f.tags.clone() })
+        for tgt in f.links.clone() {
+            match by_stem.get_cloned(tgt.clone()) {
+                .Some(dst) => {
+                    if dst == f.path { continue }
+                    let key = "${f.path}-> $dst"
+                    if seen_link.contains(key.clone()) { continue }
+                    seen_link.insert(key)
+                    links.push(GraphLink { source: f.path.clone(), target: dst.clone() })
+                }
+                .None => {}
+            }
+        }
+    }
+    nodes.sort_by({ a, b => str_cmp(a.path.clone(), b.path.clone()) })
+    GraphResponse { nodes, links, filesScanned: files.len().to_i64(), truncated }
+}
+
+pub fn note_stem(file_name: str) -> str {
+    let lower = std.text.lower(file_name.clone())
+    for ext in [".markdown", ".mdown", ".mkdn", ".mdwn", ".md", ".txt"] {
+        if lower.ends_with(ext) {
+            return slice_str(file_name.clone(), 0, file_name.len() - ext.len())
+        }
+    }
+    file_name.clone()
+}
+
+pub fn rewrite_wikilinks(content: str, old_full: str, old_stem: str, new_full: str, new_stem: str) -> (str, i64) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let count: i64 = 0
+    let b: [u8] = content
+    let _i: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= b.len { break }
+        let bang: bool = b[i] == 33u8 && i + 2 < b.len && b[i + 1] == 91u8 && b[i + 2] == 91u8
+        let plain: bool = b[i] == 91u8 && i + 1 < b.len && b[i + 1] == 91u8
+        if !bang && !plain {
+            out.push_byte(b[i])
+            continue(i + 1)
+        }
+        let open_len: u64 = if bang { 3 } else { 2 }
+        let rest = slice_str(content.clone(), i + open_len, content.len())
+        let close_rel = (rest.find("]]") catch { _ => content.len() + 1 })
+        if close_rel > content.len() {
+            out.push_str(slice_str(content.clone(), i, content.len()))
+            break
+        }
+        let inner = slice_str(content.clone(), i + open_len, i + open_len + close_rel)
+        let target_part = inner.clone()
+        let suffix = ""
+        let pipe = (inner.find("|") catch { _ => inner.len() })
+        if pipe < inner.len() {
+            target_part = slice_str(inner.clone(), 0, pipe)
+            suffix = slice_str(inner.clone(), pipe, inner.len())
+        }
+        let path_part = target_part.clone()
+        let anchor = ""
+        let hash = (target_part.find("#") catch { _ => target_part.len() })
+        if hash < target_part.len() {
+            path_part = slice_str(target_part.clone(), 0, hash)
+            anchor = slice_str(target_part.clone(), hash, target_part.len())
+        }
+        let trimmed = path_part.trim().clone()
+        let repl: Option<str> = .None
+        if trimmed == old_full { repl = .Some(new_full.clone()) }
+        if trimmed == old_stem { repl = .Some(new_stem.clone()) }
+        match repl {
+            .Some(r) => {
+                let pb: [u8] = path_part.clone()
+                let lead_end: u64 = 0
+                loop (le: u64 = 0) {
+                    if le < pb.len && (pb[le] == 32u8 || pb[le] == 9u8) {
+                        lead_end = le + 1
+                        continue(le + 1)
+                    }
+                    break
+                }
+                let trail_start: u64 = pb.len
+                loop (ts: u64 = pb.len) {
+                    if ts > lead_end && (pb[ts - 1] == 32u8 || pb[ts - 1] == 9u8) {
+                        trail_start = ts - 1
+                        continue(ts - 1)
+                    }
+                    break
+                }
+                if bang { out.push_str("![[") } else { out.push_str("[[") }
+                out.push_str(slice_str(path_part.clone(), 0, lead_end))
+                out.push_str(r.clone())
+                out.push_str(slice_str(path_part.clone(), trail_start, path_part.len()))
+                out.push_str(anchor.clone())
+                out.push_str(suffix.clone())
+                out.push_str("]]")
+                count = count + 1
+            }
+            .None => {
+                out.push_str(slice_str(content.clone(), i, i + open_len + close_rel + 2))
+            }
+        }
+        continue(i + open_len + close_rel + 2)
+    }
+    (out.to_str() catch { _ => content.clone() }, count)
+}
+
+pub struct WikiUpdate {
+    pub path: str,
+    pub content: str,
+    pub links: i64,
+}
+
+pub fn collect_wikilink_updates(root: str, old_file: str, new_file: str, skip: Set<str>) -> (Vec<WikiUpdate>, bool) needs { std.sys.Fs } {
+    let old_stem = note_stem(old_file.clone())
+    let new_stem = note_stem(new_file.clone())
+    let (walked, walk_trunc) = walk_files(root.clone(), 10000)
+    let truncated: bool = walk_trunc
+    let out: Vec<WikiUpdate> = []
+    let total: i64 = 0
+    for wf in walked {
+        if out.len() >= 1000 || total >= 5000 {
+            truncated = true
+            break
+        }
+        if !is_search_note(wf.path.clone()) { continue }
+        if skip.contains(wf.path.clone()) { continue }
+        if wf.size > 5 * 1024 * 1024 { continue }
+        let text = match try_read_text(wf.path.clone()) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let (rewritten, n) = rewrite_wikilinks(text.clone(), old_file.clone(), old_stem.clone(), new_file.clone(), new_stem.clone())
+        if n > 0 {
+            total = total + n
+            out.push(WikiUpdate { path: wf.path.clone(), content: rewritten, links: n })
+        }
+    }
+    out.sort_by({ a, b => str_cmp(a.path.clone(), b.path.clone()) })
+    (out, truncated)
+}
+
+pub fn valid_tag_name(t: str) -> bool {
+    if t.is_empty() { return false }
+    let b: [u8] = t
+    for idx in 0..b.len {
+        if !is_word_byte(b[idx]) && b[idx] != 47u8 { return false }
+    }
+    !is_all_digits(t.clone())
+}
+
+pub fn rename_body_tags(body: str, old_lower: str, new_tag: str) -> (str, i64) {
+    let count: i64 = 0
+    let in_fence: bool = false
+    let out_lines: Vec<str> = []
+    for line0 in body.split("\n") {
+        let line = line0.clone()
+        let tr = line.trim()
+        if tr.starts_with("```") || tr.starts_with("~~~") {
+            in_fence = !in_fence
+            out_lines.push(line.clone())
+            continue
+        }
+        if in_fence {
+            out_lines.push(line.clone())
+            continue
+        }
+        let rebuilt: std.bytes.Bytes = std.bytes.Bytes.new()
+        let b: [u8] = line.clone()
+        let _i: u64 = 0
+        loop (i: u64 = 0) {
+            if i >= b.len { break }
+            if b[i] != 35u8 || (i > 0 && is_word_byte(b[i - 1])) {
+                rebuilt.push_byte(b[i])
+                continue(i + 1)
+            }
+            let j_end: u64 = i + 1
+            loop (j: u64 = i + 1) {
+                if j >= b.len { break }
+                let c: u8 = b[j]
+                if !(is_word_byte(c) || c == 47u8) { break }
+                j_end = j + 1
+                continue(j + 1)
+            }
+            let j: u64 = j_end
+            let tok = slice_str(line.clone(), i + 1, j)
+            if j > i + 1 && std.text.lower(tok.clone()) == old_lower {
+                rebuilt.push_str("#$new_tag")
+                count = count + 1
+                continue(j)
+            }
+            rebuilt.push_byte(35u8)
+            continue(i + 1)
+        }
+        out_lines.push(rebuilt.to_str() catch { _ => line.clone() })
+    }
+    (std.text.join(out_lines.clone(), "\n"), count)
+}
+
+pub fn rename_frontmatter_tags(block: str, old_lower: str, new_tag: str) -> (str, i64) {
+    let count: i64 = 0
+    let in_tags: bool = false
+    let out_lines: Vec<str> = []
+    for line0 in block.split("\n") {
+        let line = line0.clone()
+        let tr = line.trim()
+        let low = std.text.lower(tr.clone())
+        if low.starts_with("tags:") || low.starts_with("tag:") || low.starts_with("keywords:") || low.starts_with("keyword:") {
+            in_tags = true
+        } else if in_tags {
+            if !(tr.starts_with("-") || tr.is_empty() || tr.starts_with("#")) {
+                in_tags = false
+            }
+        }
+        if !in_tags {
+            out_lines.push(line.clone())
+            continue
+        }
+        let rebuilt: std.bytes.Bytes = std.bytes.Bytes.new()
+        let b: [u8] = line.clone()
+        let _i: u64 = 0
+        loop (i: u64 = 0) {
+            if i >= b.len { break }
+            let c: u8 = b[i]
+            if !is_word_byte(c) && c != 47u8 {
+                rebuilt.push_byte(c)
+                continue(i + 1)
+            }
+            let j_end: u64 = i
+            loop (j: u64 = i) {
+                if j >= b.len { break }
+                let c2: u8 = b[j]
+                if !is_word_byte(c2) && c2 != 47u8 { break }
+                j_end = j + 1
+                continue(j + 1)
+            }
+            let j: u64 = j_end
+            let word = slice_str(line.clone(), i, j)
+            if std.text.lower(word.clone()) == old_lower {
+                rebuilt.push_str(new_tag.clone())
+                count = count + 1
+            } else {
+                rebuilt.push_str(word.clone())
+            }
+            continue(j)
+        }
+        out_lines.push(rebuilt.to_str() catch { _ => line.clone() })
+    }
+    (std.text.join(out_lines.clone(), "\n"), count)
+}
+
+pub fn rename_tag(state: std.sync.Shared<std.sync.Mutex<Backend>>, root: str, old_tag: str, new_tag: str, now_ns: u64) -> Result<RenameTagResult, ApiError> needs { std.sys.Fs } {
+    let canon_root = match authorized_cp(state, root.clone()) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    let old = std.text.lower(strip_hashes(old_tag.trim().clone()))
+    let nw = std.text.lower(strip_hashes(new_tag.trim().clone()))
+    if !valid_tag_name(old.clone()) || !valid_tag_name(nw.clone()) {
+        return err_result(ApiError.new("invalid_query", "Tag names may contain letters, numbers, _, - and /"))
+    }
+    if old == nw {
+        return .Ok(RenameTagResult { filesUpdated: 0, occurrences: 0, skipped: [], truncated: false })
+    }
+    let (walked, walk_trunc) = walk_files(canon_root.clone(), 5000)
+    let truncated: bool = walk_trunc
+    let files_updated: i64 = 0
+    let occurrences: i64 = 0
+    let skipped: Vec<str> = []
+    let processed: u64 = 0
+    for wf in walked {
+        if processed >= 5000 {
+            truncated = true
+            break
+        }
+        if !(is_note_path(wf.path.clone()) || is_typst_path(wf.path.clone())) { continue }
+        if wf.size > 5 * 1024 * 1024 { continue }
+        let text = match try_read_text(wf.path.clone()) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        processed = processed + 1
+        let fm_text = ""
+        let body = text.clone()
+        match frontmatter_block(text.clone()) {
+            .Some(fm) => {
+                fm_text = fm.clone()
+                body = slice_str(text.clone(), fm.len(), text.len())
+            }
+            .None => {}
+        }
+        let occ: i64 = 0
+        let new_fm = fm_text.clone()
+        if !fm_text.is_empty() {
+            let (nb, n) = rename_frontmatter_tags(fm_text.clone(), old.clone(), nw.clone())
+            if n > 0 {
+                new_fm = nb
+                occ = occ + n
+            }
+        }
+        let (new_body, n2) = rename_body_tags(body.clone(), old.clone(), nw.clone())
+        occ = occ + n2
+        if occ == 0 { continue }
+        let next = "$new_fm$new_body"
+        std.sync.Shared.with_mutex(state, { mut b =>
+            mark_self_write(mut b, wf.path.clone(), now_ns)
+        })
+        match atomic_write_text(wf.path.clone(), next.clone()) {
+            .Ok(_) => {
+                files_updated = files_updated + 1
+                occurrences = occurrences + occ
+            }
+            .Err(_) => skipped.push(wf.path.clone()),
+        }
+    }
+    .Ok(RenameTagResult { filesUpdated: files_updated, occurrences, skipped, truncated })
+}
+
+pub struct ReplaceArgs {
+    pub root: str,
+    pub query: str,
+    pub replacement: str,
+    pub caseSensitive: bool,
+    pub useRegex: bool,
+    pub paths: Vec<str>,
+}
+
+pub fn replace_in_files(state: std.sync.Shared<std.sync.Mutex<Backend>>, root: str, args: ReplaceArgs, now_ns: u64) -> Result<ReplaceResult, ApiError> needs { std.sys.Fs } {
+    if args.query.is_empty() {
+        return err_result(ApiError.new("invalid_query", "Search query is empty"))
+    }
+    if args.replacement.len() > 1000000 {
+        return err_result(ApiError.new("too_large", "Replacement text is too large"))
+    }
+    if args.paths.is_empty() || args.paths.len() > 1000 {
+        return err_result(ApiError.new("invalid_query", "No files selected"))
+    }
+    let matcher: Option<regex.Matcher> = .None
+    if args.useRegex {
+        let pat: str = if args.caseSensitive { args.query.clone() } else { "(?i)${args.query}" }
+        let m = regex.Matcher.compile(pat.clone(), regex.CompileOptions {}) catch { _ => return err_result(ApiError.new("invalid_query", "Invalid pattern: $pat")) }
+        matcher = .Some(m)
+    }
+    let files_updated: i64 = 0
+    let total_repl: i64 = 0
+    let skipped: Vec<str> = []
+    for raw0 in args.paths.clone() {
+        let raw = raw0.clone()
+        let cand: str = if raw.starts_with("/") { raw.clone() } else { std.path.join(root.clone(), raw.clone()) }
+        let canon = match canonical(cand.clone()) {
+            .Ok(c) => c,
+            .Err(_) => {
+                skipped.push(raw.clone())
+                continue
+            }
+        }
+        if !is_within_base(root.clone(), canon.clone()) || !is_search_note(canon.clone()) {
+            skipped.push(raw.clone())
+            continue
+        }
+        match try_stat(canon.clone()) {
+            .Some(st) => {
+                if st.len > 5 * 1024 * 1024 {
+                    skipped.push(raw.clone())
+                    continue
+                }
+            }
+            .None => {
+                skipped.push(raw.clone())
+                continue
+            }
+        }
+        let content = match try_read_text(canon.clone()) {
+            .Some(t) => t,
+            .None => {
+                skipped.push(raw.clone())
+                continue
+            }
+        }
+        let next = content.clone()
+        let n: i64 = 0
+        let _failed_align: bool = false
+        match matcher.clone() {
+            .Some(m) => {
+                let spans = regex.find_all(m, content.clone())
+                if spans.len() == 0 { continue }
+                n = spans.len().to_i64()
+                let rebuilt: std.bytes.Bytes = std.bytes.Bytes.new()
+                let pos: u64 = 0
+                for sp in spans.view_of() {
+                    rebuilt.push_str(slice_str(content.clone(), pos, sp.lo))
+                    rebuilt.push_str(args.replacement.clone())
+                    pos = sp.hi
+                }
+                rebuilt.push_str(slice_str(content.clone(), pos, content.len()))
+                next = rebuilt.to_str() catch { _ => content.clone() }
+            }
+            .None => {
+                if args.caseSensitive {
+                    let (built, cnt) = replace_plain(content.clone(), args.query.clone(), args.replacement.clone())
+                    next = built
+                    n = cnt
+                    if n == 0 { continue }
+                } else {
+                    let (built, cnt, ok) = replace_plain_ci(content.clone(), args.query.clone(), args.replacement.clone())
+                    if !ok {
+                        skipped.push(raw.clone())
+                        continue
+                    }
+                    next = built
+                    n = cnt
+                    if n == 0 { continue }
+                }
+            }
+        }
+        std.sync.Shared.with_mutex(state, { mut b =>
+            mark_self_write(mut b, canon.clone(), now_ns)
+        })
+        match atomic_write_text(canon.clone(), next.clone()) {
+            .Ok(_) => {
+                files_updated = files_updated + 1
+                total_repl = total_repl + n
+            }
+            .Err(_) => skipped.push(raw.clone()),
+        }
+    }
+    .Ok(ReplaceResult { filesUpdated: files_updated, totalReplacements: total_repl, skipped })
+}
+
+pub fn replace_plain(content: str, query: str, replacement: str) -> (str, i64) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let count: i64 = 0
+    let pos: u64 = 0
+    loop (pos: u64 = pos) {
+        let found = (content.find_from(query.clone(), pos) catch { _ => content.len() + 1 })
+        if found > content.len() {
+            out.push_str(slice_str(content.clone(), pos, content.len()))
+            break
+        }
+        out.push_str(slice_str(content.clone(), pos, found))
+        out.push_str(replacement.clone())
+        count = count + 1
+        if query.is_empty() { break }
+        continue(found + query.len())
+    }
+    (out.to_str() catch { _ => content.clone() }, count)
+}
+
+pub fn replace_plain_ci(content: str, query: str, replacement: str) -> (str, i64, bool) {
+    let needle = std.text.lower(query.clone())
+    let hay = std.text.lower(content.clone())
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let count: i64 = 0
+    let pos: u64 = 0
+    loop (pos: u64 = pos) {
+        if pos > content.len() { break }
+        let rest_lower = slice_str(hay.clone(), pos, hay.len())
+        let found = (rest_lower.find(needle.clone()) catch { _ => rest_lower.len() + 1 })
+        if found > rest_lower.len() {
+            out.push_str(slice_str(content.clone(), pos, content.len()))
+            break
+        }
+        let abs_found: u64 = pos + found
+        if abs_found > content.len() || abs_found + needle.len() > content.len() {
+            return (content.clone(), 0, false)
+        }
+        out.push_str(slice_str(content.clone(), pos, abs_found))
+        out.push_str(replacement.clone())
+        count = count + 1
+        continue(abs_found + needle.len())
+    }
+    (out.to_str() catch { _ => content.clone() }, count, true)
+}
+
+pub const CACHE_TTL_NS: u64 = 2_000_000_000
+
+pub fn cached_scan(state: std.sync.Shared<std.sync.Mutex<Backend>>, root: str) -> (FileListResponse, Vec<str>) needs { std.sys.Fs } {
+    let now = std.perf.now_ns()
+    let hit: Option<CachedScan> = std.sync.Shared.with_mutex(state, { b =>
+        match b.scanCache.get_cloned(root.clone()) {
+            .Some(c) => if now >= c.at && now - c.at < CACHE_TTL_NS { .Some(c.clone()) } else { .None },
+            .None => .None,
+        }
+    })
+    match hit {
+        .Some(c) => (c.files, c.notes),
+        .None => {
+            let (res, notes) = scan_workspace_files(root.clone())
+            std.sync.Shared.with_mutex(state, { mut b =>
+                b.scanCache.insert(root.clone(), CachedScan { at: now, files: res.clone(), notes: notes.clone() })
+            })
+            (res, notes)
+        }
+    }
+}
+
+pub fn cached_tags(state: std.sync.Shared<std.sync.Mutex<Backend>>, root: str) -> Vec<TagCount> needs { std.sys.Fs, std.tasks.Tasks } {
+    let now = std.perf.now_ns()
+    let hit: Option<CachedTags> = std.sync.Shared.with_mutex(state, { b =>
+        match b.tagsCache.get_cloned(root.clone()) {
+            .Some(c) => if now >= c.at && now - c.at < CACHE_TTL_NS { .Some(c.clone()) } else { .None },
+            .None => .None,
+        }
+    })
+    match hit {
+        .Some(c) => c.tags,
+        .None => {
+            let (_, notes) = cached_scan(state, root.clone())
+            let tags = extract_tags_from_files(notes)
+            std.sync.Shared.with_mutex(state, { mut b =>
+                b.tagsCache.insert(root.clone(), CachedTags { at: now, tags: tags.clone() })
+            })
+            tags
+        }
+    }
+}
+
+pub fn cached_graph(state: std.sync.Shared<std.sync.Mutex<Backend>>, root: str) -> GraphResponse needs { std.sys.Fs, std.tasks.Tasks } {
+    let now = std.perf.now_ns()
+    let hit: Option<CachedGraph> = std.sync.Shared.with_mutex(state, { b =>
+        match b.graphCache.get_cloned(root.clone()) {
+            .Some(c) => if now >= c.at && now - c.at < CACHE_TTL_NS { .Some(c.clone()) } else { .None },
+            .None => .None,
+        }
+    })
+    match hit {
+        .Some(c) => c.graph,
+        .None => {
+            let graph = build_graph(root.clone())
+            std.sync.Shared.with_mutex(state, { mut b =>
+                b.graphCache.insert(root.clone(), CachedGraph { at: now, graph: graph.clone() })
+            })
+            graph
+        }
+    }
+}
+
+pub fn cached_bib(state: std.sync.Shared<std.sync.Mutex<Backend>>, root: str) -> (Vec<BibEntry>, Vec<str>, bool) needs { std.sys.Fs, std.tasks.Tasks } {
+    let now = std.perf.now_ns()
+    let hit: Option<CachedBib> = std.sync.Shared.with_mutex(state, { b =>
+        match b.bibCache.get_cloned(root.clone()) {
+            .Some(c) => if now >= c.at && now - c.at < CACHE_TTL_NS { .Some(c.clone()) } else { .None },
+            .None => .None,
+        }
+    })
+    match hit {
+        .Some(c) => (c.entries, c.files, c.truncated),
+        .None => {
+            let (entries, files, truncated) = bib_library(root.clone())
+            std.sync.Shared.with_mutex(state, { mut b =>
+                b.bibCache.insert(root.clone(), CachedBib { at: now, entries: entries.clone(), files: files.clone(), truncated })
+            })
+            (entries, files, truncated)
+        }
+    }
+}

@@ -1,0 +1,10 @@
+namespace littera
+
+test "session decode go-omitted fields" {
+    let raw = "{\"version\":1,\"documents\":[{\"id\":\"x\",\"name\":\"n.md\",\"path\":\"/tmp/n.md\",\"text\":\"hi\",\"savedText\":\"hi\",\"revision\":2,\"savedRevision\":2,\"diskVersion\":\"abc\",\"owner\":\"main\"}],\"activeByWindow\":{\"main\":\"x\"},\"workspaceByWindow\":{\"main\":\"/tmp\"}}"
+    let s = std.json.decode<Session>(raw) catch { _ => fail std.NotFound {} }
+    assert s.version == 1
+    assert s.documents.len() == 1
+    assert s.themeId == ""
+    assert s.writingGoal == 0
+}

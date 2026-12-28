@@ -1,0 +1,65 @@
+namespace littera
+
+fn bib_sample() -> str {
+    "@article{doe2024,\n  author = {Doe, Jane and Smith, John Q.},\n  title = {A {Study} of Things},\n  journal = {Journal of Tests},\n  year = {2024},\n  volume = {3},\n  number = {2},\n  pages = {10--20},\n  doi = {10.1000/test}\n}\n\n@book{knuth1997,\n  author = {Donald E. Knuth},\n  title = {The Art of Computer Programming},\n  publisher = {Addison-Wesley},\n  year = {1997}\n}\n\n@comment{ignored}\n\n@misc{web2020,\n  author = {Web Author},\n  title = {Some Page},\n  year = {2020},\n  howpublished = {https://example.com}\n}\n"
+}
+
+test "bib parse" {
+    let entries = bib_parse(bib_sample())
+    assert entries.len() == 3
+    let first = entries.get_cloned(0)
+    match first {
+        .Some(e) => {
+            assert e.key == "doe2024"
+            assert e.typ == "article"
+            assert e.fields.get_cloned("volume") == .Some("3")
+        }
+        .None => assert false,
+    }
+}
+
+test "bib format styles" {
+    let entries = bib_parse(bib_sample())
+    let by_key: Map<str, BibEntry> = Map.new()
+    for e in entries.clone() {
+        by_key.insert(e.key.clone(), e.clone())
+    }
+    let doe = by_key.get_cloned("doe2024")
+    let knuth = by_key.get_cloned("knuth1997")
+    match (doe, knuth) {
+        (.Some(d), .Some(k)) => {
+            let apa = format_bib(d.clone(), "APA 7th")
+            assert apa.contains("Doe")
+            assert apa.contains("Smith")
+            assert apa.contains("2024")
+            assert apa.contains("Journal of Tests")
+            assert apa.contains("10–20")
+            assert apa.contains("doi.org")
+            let ieee = format_bib(k.clone(), "IEEE")
+            assert ieee.contains("D. E. Knuth")
+            assert ieee.contains("1997")
+            let abnt = format_bib(k.clone(), "ABNT")
+            assert abnt.contains("KNUTH")
+            let nature = format_bib(d.clone(), "Nature")
+            assert nature.contains("2024")
+            assert format_bib(d.clone(), "???") == format_bib(d.clone(), "apa")
+        }
+        _ => assert false,
+    }
+}
+
+test "bib citations missing" {
+    let entries = bib_parse(bib_sample())
+    let out = format_citations(entries.clone(), ["web2020", "doe2024", "nope"], "apa")
+    assert out.len() == 3
+    let third = out.get_cloned(2)
+    match third {
+        .Some(c) => assert c.missing,
+        .None => assert false,
+    }
+    let first = out.get_cloned(0)
+    match first {
+        .Some(c) => assert c.formatted.contains("https://example.com"),
+        .None => assert false,
+    }
+}

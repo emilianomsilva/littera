@@ -1,0 +1,42 @@
+namespace littera
+
+// Immutable snapshot of the environment variables the backend uses. A normal
+// std.sys.Env service is not worker-shareable; this one is, so worker threads
+// can resolve PATH/HOME/etc. safely.
+pub shareable service LocalEnv {
+    fn var(name: str) -> Option<str>;
+}
+
+pub layer LocalEnv.Fixed(move path: str, move home: str, move tmpdir: str, move shell: str, move term: str, move tinymist_bin: str, move tinymist_args: str): LocalEnv {
+    fn var(name: str) -> Option<str> {
+        if name == "PATH" {
+            if path.is_empty() { return .None }
+            return .Some(path.clone())
+        }
+        if name == "HOME" {
+            if home.is_empty() { return .None }
+            return .Some(home.clone())
+        }
+        if name == "TMPDIR" {
+            if tmpdir.is_empty() { return .None }
+            return .Some(tmpdir.clone())
+        }
+        if name == "SHELL" {
+            if shell.is_empty() { return .None }
+            return .Some(shell.clone())
+        }
+        if name == "TERM" {
+            if term.is_empty() { return .None }
+            return .Some(term.clone())
+        }
+        if name == "LITTERA_TINYMIST_BIN" {
+            if tinymist_bin.is_empty() { return .None }
+            return .Some(tinymist_bin.clone())
+        }
+        if name == "LITTERA_TINYMIST_ARGS" {
+            if tinymist_args.is_empty() { return .None }
+            return .Some(tinymist_args.clone())
+        }
+        .None
+    }
+}

@@ -1,0 +1,533 @@
+namespace littera
+
+layer Littera.App(state: std.sync.Shared<std.sync.Mutex<Backend>>, lsp_sessions: std.sync.Shared<std.sync.Mutex<Vec<LspSessionEntry>>>, move token: str, ptys: std.sync.Shared<std.sync.Mutex<Vec<PtySession>>>, watch_sink: std.sync.Sink<WatchCmd>): http.App needs { std.sys.Fs, std.sys.Process, LocalEnv, std.sys.Clock, http.Client, pty.PtySys, std.os.Libc, http.SseHub, std.tasks.Tasks } {
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let table = route_table()
+        let uid: u32 = 0
+        let opt_uid: u32 = 10000
+        let seen_paths: Set<str> = Set.new()
+        loop (i: u64 = 0) {
+            if i >= table.len() { break }
+            match table.get_cloned(i) {
+                .Some((method, path, base)) => {
+                    if is_heavy_id(base) {
+                        b.add_with_plan(method, path.clone(), uid, http.BodyPlan.Worker {})?
+                    } else {
+                        b.add(method, path.clone(), uid)?
+                    }
+                    if !seen_paths.contains(path.clone()) {
+                        seen_paths.insert(path.clone())
+                        b.add(.Options, path.clone(), opt_uid)?
+                        opt_uid = opt_uid + 1
+                    }
+                    uid = uid + 1
+                }
+                .None => {}
+            }
+            continue(i + 1)
+        }
+        b.add(.Get, "/v1/pty/{id}/{action}", uid)?
+        b.add(.Post, "/v1/pty/{id}/{action}", uid + 1)?
+        b.add(.Options, "/v1/pty/{id}/{action}", opt_uid)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.method() == .Options || req.route_id >= 9001 {
+            return cors_wrap(req, http.Response.no_content())
+        }
+        let rid = base_id_of(req.route_id)
+        if rid == 0 {
+            return cors_wrap(req, http.Response.json(200, StatusBody { status: "ok" }))
+        }
+        if !authorized_req(req, token) {
+            return cors_wrap(req, err_json(ApiError { code: "unauthorized", message: "bad token", status: 401 }))
+        }
+        let t0 = std.perf.now_ns()
+        let resp = dispatch(state, lsp_sessions, ptys, watch_sink, req, rid)
+        let t1 = std.perf.now_ns()
+        if t1 > t0 { record_perf(state, rid, t1 - t0) }
+        cors_wrap(req, move resp)
+    }
+
+}
+
+pub fn bootstrap_of(b: Backend) -> BootstrapState {
+    bootstrap_window(b, "main")
+}
+
+pub fn window_of(req: http.Request) -> str {
+    let hdr = req.header("X-Window") ?? ""
+    if !hdr.is_empty() { return hdr }
+    let q = query_param(req.query(), "window")
+    if q.is_empty() { "main" } else { q }
+}
+
+pub fn authorized_req(req: http.Request, token: str) -> bool {
+    if token.is_empty() { return true }
+    match req.bearer() {
+        .Some(got) => got == token,
+        .None => query_param(req.query(), "token") == token,
+    }
+}
+
+pub fn query_param(query: [u8], key: str) -> str {
+    let raw = std.text.from_utf8_slice(query) catch { _ => "" }
+    if raw.is_empty() { return "" }
+    for pair in raw.split("&") {
+        let eq: u64 = pair.find("=") catch { _ => pair.len() }
+        let k = slice_str(pair.clone(), 0, eq)
+        if percent_decode(k) == key {
+            if eq >= pair.len() { return "" }
+            let v = slice_str(pair.clone(), eq + 1, pair.len())
+            return percent_decode(v)
+        }
+    }
+    ""
+}
+
+pub fn percent_decode(s: str) -> str {
+    let bytes: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _i: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= bytes.len { break }
+        let c: u8 = bytes[i]
+        if c == 37u8 && i + 2 < bytes.len {
+            let hi = hex_val(bytes[i + 1])
+            let lo = hex_val(bytes[i + 2])
+            if hi >= 0 && lo >= 0 {
+                out.push_byte(((hi * 16) + lo).to_u8())
+                continue(i + 3)
+            }
+        }
+        if c == 43u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(c)
+        }
+        continue(i + 1)
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+fn hex_val(c: u8) -> i64 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i64() }
+    if c >= 97u8 && c <= 102u8 { return (c - 87u8).to_i64() }
+    if c >= 65u8 && c <= 70u8 { return (c - 55u8).to_i64() }
+    -1
+}
+
+pub fn normalize_id(id: u32) -> u32 {
+    if id >= 1000 { id - 1000 } else { id }
+}
+
+// (method, path, route id) — GET variants register at id+1000 and are
+// normalized back in handle; the Go server accepted any method per route.
+pub fn route_table() -> Vec<(http.Method, str, u32)> {
+    [
+        (.Get, "/healthz", 0),
+        (.Post, "/healthz", 0),
+        (.Get, "/version", 1),
+        (.Get, "/v1/bootstrap", 2),
+        (.Post, "/v1/bootstrap", 2),
+        (.Post, "/v1/recovery/acknowledge", 3),
+        (.Post, "/v1/auth/authorize", 4),
+        (.Post, "/v1/workspaces/open", 5),
+        (.Post, "/v1/workspaces/close", 6),
+        (.Get, "/v1/workspaces/list", 7),
+        (.Post, "/v1/workspaces/list", 7),
+        (.Post, "/v1/fs/read", 8),
+        (.Get, "/v1/fs/read", 8),
+        (.Post, "/v1/fs/write", 9),
+        (.Post, "/v1/fs/create", 10),
+        (.Post, "/v1/fs/delete", 11),
+        (.Post, "/v1/fs/rename", 12),
+        (.Get, "/v1/fs/info", 13),
+        (.Post, "/v1/fs/info", 13),
+        (.Get, "/v1/fs/exists", 14),
+        (.Post, "/v1/fs/exists", 14),
+        (.Post, "/v1/documents/open", 15),
+        (.Post, "/v1/documents/sync", 16),
+        (.Post, "/v1/documents/save", 17),
+        (.Post, "/v1/documents/read", 18),
+        (.Get, "/v1/documents/read", 18),
+        (.Post, "/v1/documents/accept-reload", 19),
+        (.Post, "/v1/documents/forget", 20),
+        (.Post, "/v1/documents/migrate", 77),
+        (.Post, "/v1/window/state", 21),
+        (.Post, "/v1/window/close", 84),
+        (.Post, "/v1/search", 22),
+        (.Post, "/v1/search/cancel", 23),
+        (.Get, "/v1/files/list", 24),
+        (.Post, "/v1/files/list", 24),
+        (.Get, "/v1/tags/list", 25),
+        (.Post, "/v1/tags/list", 25),
+        (.Post, "/v1/tags/rename", 26),
+        (.Get, "/v1/graph", 27),
+        (.Post, "/v1/graph", 27),
+        (.Post, "/v1/citations/format", 28),
+        (.Get, "/v1/bib/files", 29),
+        (.Post, "/v1/bib/files", 29),
+        (.Get, "/v1/bib/keys", 30),
+        (.Post, "/v1/bib/keys", 30),
+        (.Get, "/v1/projects/read", 31),
+        (.Post, "/v1/projects/read", 31),
+        (.Post, "/v1/projects/save", 32),
+        (.Post, "/v1/projects/combine", 33),
+        (.Post, "/v1/projects/locate", 34),
+        (.Get, "/v1/proofing/status", 35),
+        (.Post, "/v1/proofing/status", 35),
+        (.Post, "/v1/proofing/spell", 36),
+        (.Post, "/v1/proofing/languagetool", 37),
+        (.Post, "/v1/proofing/readability", 38),
+        (.Post, "/v1/lint/markdown", 39),
+        (.Post, "/v1/lint/typst", 40),
+        (.Get, "/v1/targets/get", 41),
+        (.Post, "/v1/targets/get", 41),
+        (.Post, "/v1/targets/set", 42),
+        (.Post, "/v1/wikilinks/preview", 43),
+        (.Post, "/v1/wikilinks/apply", 44),
+        (.Post, "/v1/replace", 45),
+        (.Post, "/v1/watch", 46),
+        (.Post, "/v1/unwatch", 47),
+        (.Post, "/v1/markdown/render", 49),
+        (.Post, "/v1/typst/svg", 50),
+        (.Post, "/v1/typst/pdf", 51),
+        (.Get, "/v1/typst/status", 52),
+        (.Post, "/v1/typst/status", 52),
+        (.Post, "/v1/typst/export-pdf", 53),
+        (.Post, "/v1/typst/export-pages", 54),
+        (.Get, "/v1/typst/lsp/status", 55),
+        (.Post, "/v1/typst/lsp/status", 55),
+        (.Post, "/v1/typst/lsp/complete", 56),
+        (.Post, "/v1/typst/lsp/hover", 57),
+        (.Post, "/v1/typst/lsp/definition", 58),
+        (.Post, "/v1/typst/lsp/format", 59),
+        (.Get, "/v1/pandoc/status", 60),
+        (.Post, "/v1/pandoc/status", 60),
+        (.Post, "/v1/pandoc/convert", 61),
+        (.Post, "/v1/pandoc/convert-advanced", 62),
+        (.Get, "/v1/pandoc/engines", 63),
+        (.Post, "/v1/pandoc/engines", 63),
+        (.Post, "/v1/pandoc/import", 64),
+        (.Post, "/v1/images/save", 65),
+        (.Post, "/v1/images/read", 66),
+        (.Post, "/v1/export/html", 67),
+        (.Post, "/v1/pty", 68),
+        (.Post, "/v1/exec", 70),
+        (.Get, "/v1/toolchain/status", 71),
+        (.Post, "/v1/toolchain/status", 71),
+        (.Post, "/v1/toolchain/download", 72),
+        (.Post, "/v1/toolchain/ensure", 73),
+        (.Get, "/v1/os/open-files", 74),
+        (.Post, "/v1/os/open-files", 74),
+        (.Get, "/v1/os/pending-files", 75),
+        (.Post, "/v1/os/pending-files", 75),
+        (.Post, "/v1/mermaid/fix", 76),
+        (.Post, "/v1/transfer/create", 78),
+        (.Post, "/v1/transfer/receive", 79),
+        (.Post, "/v1/transfer/ack", 80),
+        (.Post, "/v1/quit/request", 81),
+        (.Get, "/v1/quit/request", 81),
+        (.Get, "/v1/quit/ready", 82),
+        (.Post, "/v1/quit/ready", 82),
+        (.Post, "/v1/quit/cancel", 83),
+        (.Get, "/v1/debug/perf", 85),
+        (.Post, "/v1/dialogs/folder", 86),
+    ]
+}
+
+pub fn base_id_of(reg_id: u32) -> u32 {
+    let table = route_table()
+    let idx: u64 = reg_id.to_u64()
+    if idx >= table.len() {
+        if reg_id.to_u64() == table.len() || reg_id.to_u64() == table.len() + 1 { return 69 }
+        return 9999
+    }
+    match table.get_cloned(idx) {
+        .Some((_, _, base)) => base,
+        .None => 9999,
+    }
+}
+
+pub fn cors_wrap(req: http.Request, move resp: http.Response) -> http.Response {
+    match req.header("Origin") {
+        .Some(origin) => {
+            if origin.contains("127.0.0.1") || origin.contains("localhost") || origin.contains("[::1]") {
+                return resp.with_header("Access-Control-Allow-Origin", origin.clone())
+                    .with_header("Vary", "Origin")
+                    .with_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Window")
+                    .with_header("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS")
+            }
+            resp
+        }
+        .None => resp,
+    }
+}
+
+pub fn cursor_of(req: http.Request) -> std.json.Cursor {
+    std.json.Cursor.new(req.body_bytes())
+}
+
+pub fn body_str(req: http.Request, key: str) -> str {
+    cursor_of(req).str_or(key, "") ?? ""
+}
+
+pub fn body_opt_str(req: http.Request, key: str) -> Option<str> {
+    let c = cursor_of(req)
+    let v = c.opt_str(key) catch { _ => return .None }
+    v
+}
+
+pub fn body_bool(req: http.Request, key: str) -> bool {
+    cursor_of(req).bool_or(key, false) ?? false
+}
+
+pub fn body_i64(req: http.Request, key: str, fallback: i64) -> i64 {
+    cursor_of(req).i64_or(key, fallback) ?? fallback
+}
+
+pub fn body_u64(req: http.Request, key: str, fallback: u64) -> u64 {
+    cursor_of(req).u64_or(key, fallback) ?? fallback
+}
+
+pub fn body_str_array(req: http.Request, key: str) -> Vec<str> {
+    let c = cursor_of(req)
+    let arr = c.field(key) catch { _ => return [] }
+    let out: Vec<str> = []
+    let cur = arr
+    loop {
+        let item = cur.next_elem() catch { _ => return out }
+        match item {
+            .Some(el) => {
+                out.push(el.as_str() catch { _ => "" })
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+pub fn body_documents(req: http.Request) -> Vec<Document> {
+    let c = cursor_of(req)
+    let arr = c.field("documents") catch { _ => return [] }
+    let out: Vec<Document> = []
+    let cur = arr
+    loop {
+        let item = cur.next_elem() catch { _ => return out }
+        match item {
+            .Some(el) => {
+                let d = el.decode<Document>() catch { _ => empty_doc() }
+                out.push(d)
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+pub fn body_document(req: http.Request, key: str) -> Document {
+    let c = cursor_of(req)
+    let f = c.field(key) catch { _ => return empty_doc() }
+    f.decode<Document>() catch { _ => empty_doc() }
+}
+
+pub fn query_or_body(req: http.Request, key: str) -> str {
+    let q = query_param(req.query(), key)
+    if !q.is_empty() { return q }
+    body_str(req, key)
+}
+
+pub fn ok_json() -> http.Response {
+    http.Response.json(200, OkBody { ok: true })
+}
+
+pub fn json_resp<T: std.Json>(v: T) -> http.Response {
+    http.Response.json(200, v)
+}
+
+pub fn dispatch(state: std.sync.Shared<std.sync.Mutex<Backend>>, lsp_sessions: std.sync.Shared<std.sync.Mutex<Vec<LspSessionEntry>>>, ptys: std.sync.Shared<std.sync.Mutex<Vec<PtySession>>>, watch_sink: std.sync.Sink<WatchCmd>, req: http.Request, rid: u32) -> http.Response needs { std.sys.Fs, std.sys.Process, LocalEnv, std.sys.Clock, http.Client, pty.PtySys, std.os.Libc, http.SseHub, std.tasks.Tasks } {
+    match rid {
+        1 => json_resp(VersionBody { version: "0.1.0" }),
+        2 => h_bootstrap(state, req),
+        3 => h_recovery_ack(state),
+        4 => h_authorize(state, req),
+        5 => h_workspace_open(state, req),
+        6 => h_workspace_close(state, req),
+        7 => h_workspace_list(state, req),
+        8 => h_fs_read(state, req),
+        9 => h_fs_write(state, req),
+        10 => h_fs_create(state, req),
+        11 => h_fs_delete(state, req),
+        12 => h_fs_rename(state, req),
+        13 => h_fs_info(state, req),
+        14 => h_fs_exists(state, req),
+        15 => h_doc_open(state, req),
+        16 => h_doc_sync(state, req),
+        17 => h_doc_save(state, req),
+        18 => h_doc_read(state, req),
+        19 => h_doc_accept_reload(state, req),
+        20 => h_doc_forget(state, req),
+        21 => h_window_state(state, req),
+        22 => h_search(state, req),
+        23 => h_search_cancel(state, req),
+        24 => h_files_list(state, req),
+        25 => h_tags_list(state, req),
+        26 => h_tags_rename(state, req),
+        27 => h_graph(state, req),
+        28 => h_citations_format(state, req),
+        29 => h_bib_files(state, req),
+        30 => h_bib_keys(state, req),
+        31 => h_project_read(state, req),
+        32 => h_project_save(state, req),
+        33 => h_project_combine(state, req),
+        34 => h_project_locate(state, req),
+        35 => h_proof_status(state, req),
+        36 => h_spell(state, req),
+        37 => h_languagetool(state, req),
+        38 => h_readability(state, req),
+        39 => h_lint_markdown(state, req),
+        40 => h_lint_typst(state, req),
+        41 => h_target_get(state, req),
+        42 => h_target_set(state, req),
+        43 => h_wiki_preview(state, req),
+        44 => h_wiki_apply(state, req),
+        45 => h_replace(state, req),
+        46 => h_watch(state, watch_sink, req),
+        47 => h_unwatch(state, watch_sink, req),
+        49 => h_markdown_render(state, req),
+        50 => h_typst_svg(state, req),
+        51 => h_typst_pdf(state, req),
+        52 => h_typst_status(state, req),
+        53 => h_typst_export_pdf(state, req),
+        54 => h_typst_export_pages(state, req),
+        55 => h_typst_lsp_status(state, req),
+        56 => h_typst_lsp_complete(lsp_sessions, state, req),
+        57 => h_typst_lsp_hover(lsp_sessions, state, req),
+        58 => h_typst_lsp_definition(lsp_sessions, state, req),
+        59 => h_typst_lsp_format(lsp_sessions, state, req),
+        60 => h_pandoc_status(state, req),
+        61 => h_pandoc_convert(state, req),
+        62 => h_pandoc_convert_adv(state, req),
+        63 => h_pandoc_engines(state, req),
+        64 => h_pandoc_import(state, req),
+        65 => h_images_save(state, req),
+        66 => h_images_read(state, req),
+        67 => h_export_html(state, req),
+        68 => h_pty_create(state, ptys, req),
+        69 => h_pty_sub(state, ptys, req),
+        70 => err_json(ApiError.new("use_pty", "One-shot exec disabled; use the interactive PTY terminal")),
+        71 => h_tool_status(state, req),
+        72 => h_tool_download(state, req),
+        73 => h_tool_ensure(state, req),
+        74 => h_open_files(state, req),
+        75 => h_pending_files(state, req),
+        76 => h_mermaid_fix(state, req),
+        77 => h_doc_migrate(state, req),
+        78 => h_transfer_create(state, req),
+        79 => h_transfer_receive(state, req),
+        80 => h_transfer_ack(state, req),
+        81 => h_quit_request(state, req),
+        82 => h_quit_ready(state, req),
+        83 => h_quit_cancel(state, req),
+        84 => h_window_close(state, req),
+        85 => h_perf(state),
+        86 => h_dialog_folder(req),
+        _ => err_json(ApiError.new("missing", "No such route")),
+    }
+}
+
+pub fn now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+pub fn result_resp<T: std.Json>(r: Result<T, ApiError>) -> http.Response {
+    match r {
+        .Ok(v) => json_resp(v),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn unit_resp(r: Result<(), ApiError>) -> http.Response {
+    match r {
+        .Ok(_) => ok_json(),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+
+pub fn new_backend_shared(session_path: str, move open_files: Vec<str>) -> std.sync.Shared<std.sync.Mutex<Backend>> needs { std.sys.Fs } {
+    let loaded = load_backend(session_path.clone())
+    let backend = with_open_files(move loaded, open_files)
+    std.sync.Shared.new_mutex(backend)
+}
+
+pub fn with_open_files(move b: Backend, open_files: Vec<str>) -> Backend needs { std.sys.Fs } {
+    for p in open_files.clone() {
+        match authorize_file(mut b, p.clone()) {
+            .Ok(cp) => {
+                b.pendingFiles.push(cp.clone())
+                b.events.push(WatchEvent { kind: "open-files", path: "open-files:$cp", ptyId: 0, generation: 0 })
+            }
+            .Err(_) => {}
+        }
+    }
+    b
+}
+
+pub fn is_heavy_id(base: u32) -> bool {
+    match base {
+        17 | 22 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 33 | 35 | 36 | 37 | 39 | 40
+        | 43 | 44 | 45 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58 | 59
+        | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 71 | 72 | 73 | 86 => true,
+        _ => false,
+    }
+}
+
+pub fn dispatch_heavy(state: std.sync.Shared<std.sync.Mutex<Backend>>, lsp_sessions: std.sync.Shared<std.sync.Mutex<Vec<LspSessionEntry>>>, req: http.Request, rid: u32) -> http.Response needs { std.sys.Fs, std.sys.Process, LocalEnv, std.sys.Clock, http.Client, std.tasks.Tasks } {
+    match rid {
+        17 => h_doc_save(state, req),
+        22 => h_search(state, req),
+        24 => h_files_list(state, req),
+        25 => h_tags_list(state, req),
+        26 => h_tags_rename(state, req),
+        27 => h_graph(state, req),
+        28 => h_citations_format(state, req),
+        29 => h_bib_files(state, req),
+        30 => h_bib_keys(state, req),
+        33 => h_project_combine(state, req),
+        35 => h_proof_status(state, req),
+        36 => h_spell(state, req),
+        37 => h_languagetool(state, req),
+        39 => h_lint_markdown(state, req),
+        40 => h_lint_typst(state, req),
+        43 => h_wiki_preview(state, req),
+        44 => h_wiki_apply(state, req),
+        45 => h_replace(state, req),
+        49 => h_markdown_render(state, req),
+        50 => h_typst_svg(state, req),
+        51 => h_typst_pdf(state, req),
+        52 => h_typst_status(state, req),
+        53 => h_typst_export_pdf(state, req),
+        54 => h_typst_export_pages(state, req),
+        55 => h_typst_lsp_status(state, req),
+        56 => h_typst_lsp_complete(lsp_sessions, state, req),
+        57 => h_typst_lsp_hover(lsp_sessions, state, req),
+        58 => h_typst_lsp_definition(lsp_sessions, state, req),
+        59 => h_typst_lsp_format(lsp_sessions, state, req),
+        60 => h_pandoc_status(state, req),
+        61 => h_pandoc_convert(state, req),
+        62 => h_pandoc_convert_adv(state, req),
+        63 => h_pandoc_engines(state, req),
+        64 => h_pandoc_import(state, req),
+        65 => h_images_save(state, req),
+        66 => h_images_read(state, req),
+        71 => h_tool_status(state, req),
+        72 => h_tool_download(state, req),
+        73 => h_tool_ensure(state, req),
+        86 => h_dialog_folder(req),
+        _ => err_json(ApiError.new("missing", "No such route")),
+    }
+}

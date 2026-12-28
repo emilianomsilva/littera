@@ -133,8 +133,30 @@ export default function Terminal(props: TerminalProps) {
       const snap = await ptySnapshot(tab.ptyId, tab.generation);
       if (snap.generation === tab.generation && !snap.changed) return;
       const cells = snap.cells ?? [];
+      const changedRows = snap.changedRows ?? [];
+      let nextCells = tab.cells;
+      if (cells.length) {
+        if (
+          changedRows.length > 0 &&
+          tab.cols === snap.cols &&
+          tab.rows === snap.rows &&
+          tab.cells.length === snap.cols * snap.rows &&
+          cells.length === changedRows.length * snap.cols
+        ) {
+          const merged = tab.cells.slice();
+          for (let i = 0; i < changedRows.length; i++) {
+            const row = changedRows[i];
+            const src = i * snap.cols;
+            const dst = row * snap.cols;
+            for (let c = 0; c < snap.cols; c++) merged[dst + c] = cells[src + c];
+          }
+          nextCells = merged;
+        } else {
+          nextCells = cells;
+        }
+      }
       patch(tab.id, {
-        cells: cells.length ? cells : tab.cells,
+        cells: nextCells,
         generation: snap.generation,
         cursorRow: snap.cursorRow ?? 0,
         cursorCol: snap.cursorCol ?? 0,

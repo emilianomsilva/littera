@@ -1,0 +1,1027 @@
+namespace littera
+
+pub const PROJECT_DESCRIPTOR: str = ".littera-project.json"
+
+pub fn project_read(dir: str) -> Result<Option<ProjectDescriptor>, ApiError> needs { std.sys.Fs } {
+    let v = validate_path(dir.clone())
+    match v {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {}
+    }
+    let path = std.path.join(dir.clone(), PROJECT_DESCRIPTOR)
+    let text = match try_read_text(path.clone()) {
+        .Some(t) => t,
+        .None => return .Ok(.None),
+    }
+    let d = std.json.decode<ProjectDescriptor>(text) catch { _ => return err_result(ApiError.new("invalid_query", "Project descriptor is not valid JSON")) }
+    .Ok(.Some(d))
+}
+
+pub fn project_write(dir: str, desc: ProjectDescriptor) -> Result<(), ApiError> needs { std.sys.Fs } {
+    let v = validate_path(dir.clone())
+    match v {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {}
+    }
+    let info = std.sys.Fs.stat(dir.clone()) catch { _ => return err_result(ApiError.new("invalid_path", "Project folder does not exist")) }
+    if info.kind != .Dir {
+        return err_result(ApiError.new("invalid_path", "Project folder does not exist"))
+    }
+    let title = desc.title.clone()
+    if title.trim().is_empty() { title = base_name(dir.clone()) }
+    let out = ProjectDescriptor {
+        title: title.clone(), main: desc.main.clone(), order: desc.order.clone(),
+        csl: desc.csl.clone(), template: desc.template.clone(), pdfEngine: desc.pdfEngine.clone(),
+        bibliography: desc.bibliography.clone(),
+    }
+    let raw = std.json.format_pretty(std.json.encode(out)) catch { _ => std.json.encode(out.clone()) }
+    atomic_write_text(std.path.join(dir.clone(), PROJECT_DESCRIPTOR), raw)
+}
+
+pub fn within_root(root: str, rel: str) -> Result<str, ApiError> needs { std.sys.Fs } {
+    if rel.starts_with("/") {
+        return err_result(ApiError.new("invalid_path", "absolute path not allowed: $rel"))
+    }
+    if rel.contains("..") {
+        return err_result(ApiError.new("invalid_path", "path escapes project: $rel"))
+    }
+    let base = match canonical(root.clone()) {
+        .Ok(c) => c,
+        .Err(_) => root.clone(),
+    }
+    let candidate = std.path.join(base.clone(), rel.clone())
+    let exists = std.sys.Fs.exists(candidate.clone()) catch { _ => false }
+    if !exists {
+        return err_result(ApiError.new("invalid_path", "chapter not found: $rel"))
+    }
+    let resolved = match canonical(candidate.clone()) {
+        .Ok(c) => c,
+        .Err(_) => return err_result(ApiError.new("invalid_path", "chapter not found: $rel")),
+    }
+    if resolved != base && !is_within_base(base.clone(), resolved.clone()) {
+        return err_result(ApiError.new("invalid_path", "path escapes project: $rel"))
+    }
+    let info = std.sys.Fs.stat(resolved.clone()) catch { _ => return err_result(ApiError.new("invalid_path", "chapter not found: $rel")) }
+    if info.kind == .Dir {
+        return err_result(ApiError.new("invalid_path", "chapter not found: $rel"))
+    }
+    .Ok(resolved)
+}
+
+pub fn project_main_file(root: str, desc: Option<ProjectDescriptor>) -> Result<Option<str>, ApiError> needs { std.sys.Fs } {
+    match desc.clone() {
+        .None => .Ok(.None),
+        .Some(d) => {
+            match d.main.clone() {
+                .Some(m) => {
+                    if m.is_empty() { return .Ok(.None) }
+                    match within_root(root.clone(), m.clone()) {
+                        .Ok(p) => .Ok(.Some(p)),
+                        .Err(e) => .Err(e),
+                    }
+                }
+                .None => .Ok(.None),
+            }
+        }
+    }
+}
+
+pub fn project_note_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let (walked, _) = walk_files(root.clone(), 5000)
+    let out: Vec<str> = []
+    for wf in walked {
+        let l = std.text.lower(wf.path.clone())
+        if l.ends_with(".md") || l.ends_with(".markdown") || l.ends_with(".txt") || l.ends_with(".mdown") {
+            out.push(wf.path.clone())
+        }
+    }
+    out.sort_by({ a, b => str_cmp(a.clone(), b.clone()) })
+    out
+}
+
+pub fn project_combine(root: str) -> Result<CombineResult, ApiError> needs { std.sys.Fs } {
+    let desc = match project_read(root.clone()) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    let d = match desc {
+        .Some(x) => x,
+        .None => return err_result(ApiError.new("missing", "Not a project folder (no $PROJECT_DESCRIPTOR)")),
+    }
+    let title = d.title.clone()
+    if title.is_empty() { title = base_name(root.clone()) }
+    let chapters: Vec<str> = []
+    match d.order.clone() {
+        .Some(order) => {
+            if !order.is_empty() {
+                for rel in order {
+                    match within_root(root.clone(), rel.clone()) {
+                        .Ok(p) => chapters.push(p),
+                        .Err(e) => return .Err(e),
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    if chapters.is_empty() {
+        match d.main.clone() {
+            .Some(m) => {
+                if !m.is_empty() {
+                    match within_root(root.clone(), m.clone()) {
+                        .Ok(main_p) => {
+                            chapters.push(main_p.clone())
+                            for p in project_note_files(root.clone()) {
+                                if p != main_p { chapters.push(p.clone()) }
+                            }
+                        }
+                        .Err(e) => return .Err(e),
+                    }
+                } else {
+                    chapters = project_note_files(root.clone())
+                }
+            }
+            .None => {
+                chapters = project_note_files(root.clone())
+            }
+        }
+    }
+    let md = "# $title\n"
+    let done: Vec<str> = []
+    for p in chapters {
+        let data = match read_file_safe(p.clone()) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        if data.len() > 5 * 1024 * 1024 {
+            return err_result(ApiError.new("too_large", "Chapter exceeds 5 MB: ${base_name(p.clone())}"))
+        }
+        md.push("\n\n")
+        md.push(data.trim().clone())
+        md.push("\n")
+        done.push(p.clone())
+    }
+    if md.len() > 10 * 1024 * 1024 {
+        return err_result(ApiError.new("too_large", "Combined project exceeds 10 MB"))
+    }
+    .Ok(CombineResult { markdown: md, title: title.clone(), chapters: done })
+}
+
+pub fn project_locate(path: str) -> (str, Option<ProjectDescriptor>) needs { std.sys.Fs } {
+    let cur = path.clone()
+    let info = try_stat(cur.clone())
+    match info {
+        .Some(st) => {
+            if st.kind != .Dir { cur = parent_of(cur.clone()) }
+        }
+        .None => {
+            cur = parent_of(cur.clone())
+        }
+    }
+    let _level: u64 = 0
+    loop (level: u64 = 0) {
+        if level >= 32 { break }
+        match project_read(cur.clone()) {
+            .Ok(.Some(d)) => {
+                let dd = d.clone()
+                if dd.title.is_empty() {
+                    dd = ProjectDescriptor {
+                        title: base_name(cur.clone()), main: dd.main.clone(), order: dd.order.clone(),
+                        csl: dd.csl.clone(), template: dd.template.clone(), pdfEngine: dd.pdfEngine.clone(),
+                        bibliography: dd.bibliography.clone(),
+                    }
+                }
+                return (cur.clone(), .Some(dd))
+            }
+            .Ok(.None) => {}
+            .Err(_) => {}
+        }
+        let parent = parent_of(cur.clone())
+        if parent == cur { break }
+        cur = parent
+        continue(level + 1)
+    }
+    ("", .None)
+}
+
+pub fn h_project_read(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    match auth_root(state, req, "root") {
+        .Ok(root) => {
+            match project_read(root.clone()) {
+                .Ok(d) => json_resp(ProjectReadBody { project: d }),
+                .Err(e) => err_json(e.clone()),
+            }
+        }
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_project_save(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let c = cursor_of(req)
+    let desc_c = c.field("descriptor") catch { _ => return err_json(ApiError.new("invalid_query", "missing descriptor")) }
+    let desc = desc_c.decode<ProjectDescriptor>() catch { _ => return err_json(ApiError.new("invalid_query", "invalid descriptor")) }
+    match auth_root(state, req, "root") {
+        .Ok(root) => unit_resp(project_write(root.clone(), desc)),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_project_combine(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    match auth_root(state, req, "root") {
+        .Ok(root) => result_resp(project_combine(root)),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_project_locate(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let raw = body_str(req, "path")
+    let cp: str = match authorized_cp(state, raw.clone()) {
+        .Ok(c) => c,
+        .Err(_) => match canonical(raw.clone()) {
+            .Ok(c) => c,
+            .Err(e) => return err_json(e.clone()),
+        },
+    }
+    let (root, desc) = project_locate(cp.clone())
+    match desc {
+        .None => json_resp(ProjectLocateBody { root: "", descriptor: .None }),
+        .Some(d) => json_resp(ProjectLocateBody { root: root.clone(), descriptor: .Some(d) }),
+    }
+}
+
+// ---- BibTeX ----
+
+pub struct BibEntry {
+    pub key: str,
+    pub typ: str,
+    pub fields: Map<str, str>,
+}
+
+pub struct BibParser {
+    pub src: str,
+    pub i: u64,
+    pub n: u64,
+}
+
+pub fn bib_byte(p: BibParser, idx: u64) -> u8 {
+    byte_at(p.src.clone(), idx)
+}
+
+pub fn bib_skip_ws(mut p: BibParser) {
+    loop {
+        if p.i >= p.n { break }
+        let c: u8 = bib_byte(p.clone(), p.i)
+        if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 {
+            p.i = p.i + 1
+            continue
+        }
+        if c == 37u8 {
+            loop {
+                if p.i >= p.n { break }
+                if bib_byte(p.clone(), p.i) == 10u8 { break }
+                p.i = p.i + 1
+            }
+            continue
+        }
+        break
+    }
+}
+
+pub fn bib_bare_word(mut p: BibParser) -> str {
+    let start: u64 = p.i
+    loop {
+        if p.i >= p.n { break }
+        let c: u8 = bib_byte(p.clone(), p.i)
+        let ok: bool = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8)
+            || c == 95u8 || c == 45u8 || c == 58u8 || c == 46u8 || c == 47u8
+        if !ok { break }
+        p.i = p.i + 1
+    }
+    slice_str(p.src.clone(), start, p.i)
+}
+
+pub fn bib_read_value(mut p: BibParser) -> Option<str> {
+    bib_skip_ws(mut p)
+    if p.i >= p.n { return .None }
+    let c0: u8 = bib_byte(p.clone(), p.i)
+    if c0 == 123u8 {
+        let depth: i64 = 0
+        let start: u64 = p.i
+        loop {
+            if p.i >= p.n { return .None }
+            let c: u8 = bib_byte(p.clone(), p.i)
+            if c == 123u8 {
+                depth = depth + 1
+            } else if c == 125u8 {
+                depth = depth - 1
+                if depth == 0 {
+                    let inner = slice_str(p.src.clone(), start + 1, p.i)
+                    p.i = p.i + 1
+                    return .Some(inner)
+                }
+            }
+            p.i = p.i + 1
+        }
+    }
+    if c0 == 34u8 {
+        p.i = p.i + 1
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        loop {
+            if p.i >= p.n { return .None }
+            let c: u8 = bib_byte(p.clone(), p.i)
+            if c == 34u8 {
+                p.i = p.i + 1
+                return .Some(out.to_str() catch { _ => "" })
+            }
+            if c == 92u8 && p.i + 1 < p.n {
+                out.push_byte(c)
+                out.push_byte(bib_byte(p.clone(), p.i + 1))
+                p.i = p.i + 2
+                continue
+            }
+            out.push_byte(c)
+            p.i = p.i + 1
+        }
+    }
+    let w = bib_bare_word(mut p)
+    if w.is_empty() { .None } else { .Some(w) }
+}
+
+pub fn fields_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b: [u8] = s
+    for idx in 0..b.len {
+        let c: u8 = b[idx]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            if cur.len() > 0 {
+                out.push(cur.to_str() catch { _ => "" })
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(c)
+        }
+    }
+    if cur.len() > 0 {
+        out.push(cur.to_str() catch { _ => "" })
+    }
+    out
+}
+
+pub fn clean_value(v: str) -> str {
+    std.text.join(fields_ws(v.clone()), " ")
+}
+
+pub fn bib_parse(src: str) -> Vec<BibEntry> {
+    let p = BibParser { src: src.clone(), i: 0, n: src.len() }
+    let macros: Map<str, str> = Map.new()
+    let out: Vec<BibEntry> = []
+    loop {
+        bib_skip_ws(mut p)
+        if p.i >= p.n { break }
+        if bib_byte(p.clone(), p.i) != 64u8 {
+            p.i = p.i + 1
+            continue
+        }
+        p.i = p.i + 1
+        bib_skip_ws(mut p)
+        let kind = std.text.lower(bib_bare_word(mut p))
+        bib_skip_ws(mut p)
+        if p.i >= p.n { break }
+        let open: u8 = bib_byte(p.clone(), p.i)
+        if open != 123u8 && open != 40u8 { continue }
+        let close: u8 = if open == 40u8 { 41u8 } else { 125u8 }
+        p.i = p.i + 1
+        if kind == "comment" || kind == "preamble" {
+            let depth: i64 = 1
+            loop {
+                if p.i >= p.n || depth <= 0 { break }
+                let c: u8 = bib_byte(p.clone(), p.i)
+                if c == open { depth = depth + 1 }
+                if c == close { depth = depth - 1 }
+                p.i = p.i + 1
+            }
+            continue
+        }
+        if kind == "string" {
+            bib_skip_ws(mut p)
+            let name = std.text.lower(bib_bare_word(mut p))
+            bib_skip_ws(mut p)
+            if p.i < p.n && bib_byte(p.clone(), p.i) == 61u8 {
+                p.i = p.i + 1
+                match bib_read_value(mut p) {
+                    .Some(v) => {
+                        if !name.is_empty() { macros.insert(name, clean_value(v.clone())) }
+                    }
+                    .None => {}
+                }
+            }
+            loop {
+                if p.i >= p.n { break }
+                if bib_byte(p.clone(), p.i) == close { break }
+                p.i = p.i + 1
+            }
+            if p.i < p.n { p.i = p.i + 1 }
+            continue
+        }
+        bib_skip_ws(mut p)
+        let key_start: u64 = p.i
+        loop {
+            if p.i >= p.n { break }
+            let c: u8 = bib_byte(p.clone(), p.i)
+            if c == 44u8 || c == close || c == 10u8 { break }
+            p.i = p.i + 1
+        }
+        let key = slice_str(src.clone(), key_start, p.i).trim().clone()
+        if p.i < p.n && bib_byte(p.clone(), p.i) == 44u8 { p.i = p.i + 1 }
+        if key.is_empty() {
+            loop {
+                if p.i >= p.n { break }
+                if bib_byte(p.clone(), p.i) == close { break }
+                p.i = p.i + 1
+            }
+            if p.i < p.n { p.i = p.i + 1 }
+            continue
+        }
+        let fields: Map<str, str> = Map.new()
+        loop {
+            bib_skip_ws(mut p)
+            if p.i >= p.n { break }
+            if bib_byte(p.clone(), p.i) == close {
+                p.i = p.i + 1
+                break
+            }
+            let fname = std.text.lower(bib_bare_word(mut p))
+            bib_skip_ws(mut p)
+            if fname.is_empty() || p.i >= p.n || bib_byte(p.clone(), p.i) != 61u8 {
+                loop {
+                    if p.i >= p.n { break }
+                    let c: u8 = bib_byte(p.clone(), p.i)
+                    if c == 44u8 || c == close { break }
+                    p.i = p.i + 1
+                }
+                if p.i < p.n && bib_byte(p.clone(), p.i) == 44u8 { p.i = p.i + 1 }
+                continue
+            }
+            p.i = p.i + 1
+            let parts: Vec<str> = []
+            loop {
+                match bib_read_value(mut p) {
+                    .None => break,
+                    .Some(v) => {
+                        let lv = std.text.lower(v.trim().clone())
+                        match macros.get_cloned(lv.clone()) {
+                            .Some(m) => {
+                                if !v.contains(" ") && !v.contains("{") {
+                                    parts.push(m.clone())
+                                } else {
+                                    parts.push(v.clone())
+                                }
+                            }
+                            .None => parts.push(v.clone()),
+                        }
+                    }
+                }
+                bib_skip_ws(mut p)
+                if p.i < p.n && bib_byte(p.clone(), p.i) == 35u8 {
+                    p.i = p.i + 1
+                    continue
+                }
+                break
+            }
+            if !parts.is_empty() && !fname.is_empty() {
+                fields.insert(fname.clone(), clean_value(std.text.join(parts.clone(), "")))
+            }
+            bib_skip_ws(mut p)
+            if p.i < p.n && bib_byte(p.clone(), p.i) == 44u8 { p.i = p.i + 1 }
+        }
+        out.push(BibEntry { key: key.clone(), typ: kind.clone(), fields })
+    }
+    out
+}
+
+pub fn parse_bib_file(path: str) -> Vec<BibEntry> needs { std.sys.Fs } {
+    match try_read_text(path.clone()) {
+        .Some(t) => bib_parse(t.clone()),
+        .None => [],
+    }
+}
+
+pub fn bib_library(root: str) -> (Vec<BibEntry>, Vec<str>, bool) needs { std.sys.Fs, std.tasks.Tasks } {
+    let (walked, wtrunc) = walk_files(root.clone(), 200)
+    let files: Vec<str> = []
+    for wf in walked {
+        if has_suffix_fold(wf.path.clone(), ".bib") && wf.size <= 5 * 1024 * 1024 {
+            files.push(wf.path.clone())
+        }
+    }
+    files.sort_by({ a, b => str_cmp(a.clone(), b.clone()) })
+    let entries: Vec<BibEntry> = []
+    if files.len() > 1 {
+        let parsed = std.tasks.par_map_dynamic(files.clone(), 1, { f => parse_bib_file(f.clone()) })
+        for group in parsed {
+            for e in group {
+                entries.push(e.clone())
+            }
+        }
+    } else {
+        for f in files.clone() {
+            for e in parse_bib_file(f.clone()) {
+                entries.push(e.clone())
+            }
+        }
+    }
+    (entries, files, wtrunc)
+}
+
+pub fn h_bib_files(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.tasks.Tasks } {
+    match auth_root(state, req, "root") {
+        .Ok(root) => {
+            let (_, files, _) = cached_bib(state, root)
+            json_resp(FilesBody { files })
+        }
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_bib_keys(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.tasks.Tasks } {
+    match auth_root(state, req, "root") {
+        .Ok(root) => {
+            let (entries, _, _) = cached_bib(state, root.clone())
+            let seen: Set<str> = Set.new()
+            let keys: Vec<str> = []
+            for e in entries {
+                if !seen.contains(e.key.clone()) {
+                    seen.insert(e.key.clone())
+                    keys.push(e.key.clone())
+                }
+            }
+            keys.sort_by({ a, b => str_cmp(a.clone(), b.clone()) })
+            if keys.len() > 2000 {
+                let capped: Vec<str> = []
+                for idx in 0..2000 {
+                    match keys.get_cloned(idx) {
+                        .Some(k) => capped.push(k),
+                        .None => {}
+                    }
+                }
+                return json_resp(KeysBody { keys: capped })
+            }
+            json_resp(KeysBody { keys })
+        }
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_citations_format(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.tasks.Tasks } {
+    match auth_root(state, req, "root") {
+        .Ok(root) => {
+            let (entries, bibs, trunc) = cached_bib(state, root.clone())
+            let cites = format_citations(entries.clone(), body_str_array(req, "keys"), body_str(req, "style"))
+            json_resp(CitationsResult { citations: cites, bibliographies: bibs, truncated: trunc })
+        }
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn normalize_style(style: str) -> str {
+    let s = std.text.lower(style.clone())
+    if s.contains("chicago") { return "chicago" }
+    if s.contains("ieee") { return "ieee" }
+    if s.contains("abnt") { return "abnt" }
+    if s.contains("mla") { return "mla" }
+    if s.contains("nature") { return "nature" }
+    "apa"
+}
+
+pub struct Person {
+    pub first: str,
+    pub last: str,
+}
+
+pub fn split_authors(raw: str) -> Vec<Person> {
+    let cleaned = raw.replace("\n", " ")
+    let out: Vec<Person> = []
+    for p0 in cleaned.split(" and ") {
+        let p = trim_braces_spaces(p0.clone())
+        if p.is_empty() || std.text.lower(p.clone()) == "others" { continue }
+        let comma = (p.find(",") catch { _ => p.len() + 1 })
+        if comma <= p.len() {
+            let last = slice_str(p.clone(), 0, comma).trim().clone()
+            let first = slice_str(p.clone(), comma + 1, p.len()).trim().clone()
+            out.push(Person { first, last })
+        } else {
+            let words = fields_ws(p.clone())
+            if words.is_empty() { continue }
+            if words.len() == 1 {
+                out.push(Person { first: "", last: words.get_cloned(0) ?? "" })
+            } else {
+                let first_words: Vec<str> = []
+                for widx in 0..(words.len() - 1) {
+                    match words.get_cloned(widx) {
+                        .Some(w) => first_words.push(w.clone()),
+                        .None => {}
+                    }
+                }
+                let last_w = match words.get_cloned(words.len() - 1) {
+                    .Some(w) => w,
+                    .None => "",
+                }
+                out.push(Person { first: std.text.join(first_words.clone(), " "), last: last_w })
+            }
+        }
+    }
+    out
+}
+
+pub fn trim_braces_spaces(s: str) -> str {
+    let t = s.trim().clone()
+    loop {
+        if t.starts_with("{") || t.starts_with("}") || t.starts_with(" ") {
+            t = slice_str(t.clone(), 1, t.len())
+            continue
+        }
+        break
+    }
+    loop {
+        if t.ends_with("{") || t.ends_with("}") || t.ends_with(" ") {
+            t = slice_str(t.clone(), 0, t.len() - 1)
+            continue
+        }
+        break
+    }
+    t.trim().clone()
+}
+
+pub fn initials(first: str) -> str {
+    let out = ""
+    let cleaned = first.replace(".", " ")
+    for w in fields_ws(cleaned.clone()) {
+        let b: [u8] = w.clone()
+        if b.is_empty() { continue }
+        let c: u8 = b[0]
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c > 127u8 {
+            let ch = slice_str(w.clone(), 0, 1)
+            out.push("$ch. ")
+        }
+    }
+    out.trim().clone()
+}
+
+pub fn clean_text(s: str) -> str {
+    let t = s.replace("{", "").replace("}", "").replace("~", " ").replace("\\&", "&")
+    std.text.join(fields_ws(t.clone()), " ")
+}
+
+pub fn bib_field(e: BibEntry, names: Vec<str>) -> str {
+    for n in names {
+        match e.fields.get_cloned(n.clone()) {
+            .Some(v) => {
+                if !v.trim().is_empty() { return clean_text(v.clone()) }
+            }
+            .None => {}
+        }
+    }
+    ""
+}
+
+pub fn year_of(e: BibEntry) -> str {
+    let y = bib_field(e.clone(), ["year"])
+    if !y.is_empty() { return y }
+    let d = bib_field(e.clone(), ["date"])
+    if d.len() >= 4 { return slice_str(d.clone(), 0, 4) }
+    "n.d."
+}
+
+pub fn pages_of(e: BibEntry) -> str {
+    bib_field(e.clone(), ["pages"]).replace("--", "–")
+}
+
+pub fn join_names(names: Vec<str>, last_sep: str, two_sep: str) -> str {
+    if names.is_empty() { return "" }
+    if names.len() == 1 {
+        return names.get_cloned(0) ?? ""
+    }
+    if names.len() == 2 {
+        let a = names.get_cloned(0) ?? ""
+        let b = names.get_cloned(1) ?? ""
+        match (a, b) {
+            (a, b) => "$a$two_sep$b",
+        }
+    }
+    let head: Vec<str> = []
+    for idx in 0..(names.len() - 1) {
+        match names.get_cloned(idx) {
+            .Some(n) => head.push(n.clone()),
+            .None => {}
+        }
+    }
+    match names.get_view(names.len() - 1) {
+        .Some(l) => "${std.text.join(head.clone(), ", ")}$last_sep$l",
+        .None => std.text.join(head.clone(), ", "),
+    }
+}
+
+pub fn apa_authors(authors: Vec<Person>) -> str {
+    let names: Vec<str> = []
+    for a in authors.clone() {
+        if a.first.is_empty() {
+            names.push(a.last.clone())
+        } else {
+            names.push("${a.last}, ${initials(a.first.clone())}")
+        }
+    }
+    if names.len() > 20 {
+        let kept: Vec<str> = []
+        for idx in 0..19 {
+            match names.get_cloned(idx) {
+                .Some(n) => kept.push(n.clone()),
+                .None => {}
+            }
+        }
+        match names.get_cloned(names.len() - 1) {
+            .Some(l) => kept.push("... $l"),
+            .None => {}
+        }
+        names = kept
+    }
+    join_names(names.clone(), ", & ", ", & ")
+}
+
+pub fn chicago_authors(authors: Vec<Person>) -> str {
+    let names: Vec<str> = []
+    let idx: u64 = 0
+    for a in authors.clone() {
+        let full = "${a.first} ${a.last}".trim().clone()
+        if idx == 0 && !a.first.is_empty() {
+            names.push("${a.last}, ${a.first}")
+        } else {
+            names.push(full)
+        }
+        idx = idx + 1
+    }
+    if names.len() > 10 {
+        let head: Vec<str> = []
+        for k in 0..7 {
+            match names.get_cloned(k) {
+                .Some(n) => head.push(n.clone()),
+                .None => {}
+            }
+        }
+        return "${std.text.join(head.clone(), ", ")}, et al."
+    }
+    join_names(names.clone(), ", and ", ", and ")
+}
+
+pub fn mla_authors(authors: Vec<Person>) -> str {
+    let names: Vec<str> = []
+    let idx: u64 = 0
+    for a in authors.clone() {
+        if idx == 0 && !a.first.is_empty() {
+            names.push("${a.last}, ${a.first}")
+        } else {
+            names.push("${a.first} ${a.last}".trim().clone())
+        }
+        idx = idx + 1
+    }
+    if names.len() > 2 {
+        match names.get_view(0) {
+            .Some(f) => return "$f, et al.",
+            .None => return "",
+        }
+    }
+    join_names(names.clone(), ", and ", ", and ")
+}
+
+pub fn ieee_authors(authors: Vec<Person>) -> str {
+    let names: Vec<str> = []
+    for a in authors.clone() {
+        if a.first.is_empty() {
+            names.push(a.last.clone())
+        } else {
+            names.push("${initials(a.first.clone())} ${a.last}")
+        }
+    }
+    if names.len() > 6 {
+        match names.get_view(0) {
+            .Some(f) => return "$f et al.",
+            .None => return "",
+        }
+    }
+    join_names(names.clone(), ", and ", " and ")
+}
+
+pub fn abnt_authors(authors: Vec<Person>) -> str {
+    let names: Vec<str> = []
+    for a in authors.clone() {
+        let up = std.text.upper(a.last.clone())
+        if a.first.is_empty() {
+            names.push("$up.")
+        } else {
+            names.push("$up, ${initials(a.first.clone())}")
+        }
+    }
+    std.text.join(names.clone(), "; ")
+}
+
+pub fn nature_authors(authors: Vec<Person>) -> str {
+    let names: Vec<str> = []
+    for a in authors.clone() {
+        if a.first.is_empty() {
+            names.push(a.last.clone())
+        } else {
+            names.push("${a.last}, ${initials(a.first.clone())}")
+        }
+    }
+    if names.len() > 5 {
+        match names.get_view(0) {
+            .Some(f) => return "$f et al.",
+            .None => return "",
+        }
+    }
+    std.text.join(names.clone(), ", ")
+}
+
+pub fn thesis_kind(typ: str) -> str {
+    if typ == "phdthesis" { "PhD thesis" } else { "Master's thesis" }
+}
+
+pub fn or_default2(a: str, b: str) -> str {
+    if !a.is_empty() { a.clone() } else { b.clone() }
+}
+
+pub fn format_bib(e: BibEntry, style: str) -> str {
+    let st = normalize_style(style.clone())
+    let raw_authors = bib_field(e.clone(), ["author"])
+    if raw_authors.is_empty() { raw_authors = bib_field(e.clone(), ["editor"]) }
+    let authors = split_authors(raw_authors.clone())
+    let title = bib_field(e.clone(), ["title"])
+    let year = year_of(e.clone())
+    let pages = pages_of(e.clone())
+    let journal = bib_field(e.clone(), ["journal", "journaltitle"])
+    let volume = bib_field(e.clone(), ["volume"])
+    let number = bib_field(e.clone(), ["number"])
+    let publisher = bib_field(e.clone(), ["publisher"])
+    let school = bib_field(e.clone(), ["school"])
+    let booktitle = bib_field(e.clone(), ["booktitle"])
+    let doi = bib_field(e.clone(), ["doi"])
+    let url = bib_field(e.clone(), ["url", "howpublished"])
+    let doi_suffix = ""
+    if !doi.is_empty() {
+        doi = doi.replace("https://doi.org/", "").replace("http://doi.org/", "")
+        doi_suffix = " https://doi.org/$doi"
+    } else if !url.is_empty() {
+        doi_suffix = " $url"
+    }
+    let author_str: str = ""
+    if st == "chicago" {
+        author_str = chicago_authors(authors.clone())
+    } else if st == "ieee" {
+        author_str = ieee_authors(authors.clone())
+    } else if st == "abnt" {
+        author_str = abnt_authors(authors.clone())
+    } else if st == "mla" {
+        author_str = mla_authors(authors.clone())
+    } else if st == "nature" {
+        author_str = nature_authors(authors.clone())
+    } else {
+        author_str = apa_authors(authors.clone())
+    }
+    if author_str.is_empty() {
+        author_str = bib_field(e.clone(), ["organization"])
+        if author_str.is_empty() { author_str = title.clone() }
+    }
+    let typ = std.text.lower(e.typ.clone())
+    let is_thesis: bool = typ == "phdthesis" || typ == "mastersthesis" || typ == "thesis"
+    let b = ""
+    if st == "apa" {
+        b = "$author_str ($year). $title."
+        if !journal.is_empty() {
+            b.push(" $journal")
+            if !volume.is_empty() { b.push(", $volume") }
+            if !number.is_empty() { b.push("($number)") }
+            if !pages.is_empty() { b.push(", $pages") }
+            b.push(".")
+        } else if !booktitle.is_empty() {
+            b.push(" In $booktitle.")
+            if !publisher.is_empty() { b.push(" $publisher.") }
+        } else if is_thesis {
+            b.push(" [${thesis_kind(typ.clone())}, ${or_default2(school.clone(), publisher.clone())}].")
+        } else if !publisher.is_empty() {
+            b.push(" $publisher.")
+        }
+        b.push(doi_suffix.clone())
+        return b.trim().clone()
+    }
+    if st == "chicago" {
+        b = "$author_str. $year. \"$title.\""
+        if !journal.is_empty() {
+            b.push(" $journal")
+            if !volume.is_empty() { b.push(" $volume") }
+            if !number.is_empty() { b.push(" ($number)") }
+            if !pages.is_empty() { b.push(": $pages") }
+            b.push(".")
+        } else if !booktitle.is_empty() {
+            b.push(" In $booktitle.")
+            if !publisher.is_empty() { b.push(" $publisher.") }
+        } else if is_thesis {
+            b.push(" ${thesis_kind(typ.clone())}, ${or_default2(school.clone(), publisher.clone())}.")
+        } else if !publisher.is_empty() {
+            b.push(" $publisher.")
+        }
+        b.push(doi_suffix.clone())
+        return b.trim().clone()
+    }
+    if st == "ieee" {
+        b = "$author_str, \"$title,\""
+        if !journal.is_empty() {
+            b.push(" $journal,")
+            if !volume.is_empty() { b.push(" vol. $volume,") }
+            if !number.is_empty() { b.push(" no. $number,") }
+            if !pages.is_empty() { b.push(" pp. $pages,") }
+            b.push(" $year.")
+        } else if is_thesis {
+            b.push(" ${thesis_kind(typ.clone())}, ${or_default2(school.clone(), publisher.clone())}, $year.")
+        } else {
+            if !publisher.is_empty() { b.push(" $publisher,") }
+            b.push(" $year.")
+        }
+        b.push(doi_suffix.clone())
+        return b.trim().clone()
+    }
+    if st == "abnt" {
+        b = "$author_str $title."
+        if !journal.is_empty() {
+            b.push(" $journal,")
+            if !volume.is_empty() { b.push(" v. $volume,") }
+            if !pages.is_empty() { b.push(" p. $pages,") }
+            b.push(" $year.")
+        } else if is_thesis {
+            b.push(" $year. ${thesis_kind(typ.clone())} – ${or_default2(school.clone(), publisher.clone())}.")
+        } else {
+            if !publisher.is_empty() { b.push(" $publisher,") }
+            b.push(" $year.")
+        }
+        b.push(doi_suffix.clone())
+        return b.trim().clone()
+    }
+    if st == "mla" {
+        b = "$author_str. \"$title.\""
+        if !journal.is_empty() {
+            b.push(" $journal,")
+            if !volume.is_empty() { b.push(" vol. $volume,") }
+            if !number.is_empty() { b.push(" no. $number,") }
+            b.push(" $year,")
+            if !pages.is_empty() {
+                b.push(" pp. $pages.")
+            } else {
+                b.push(".")
+            }
+        } else if is_thesis {
+            b.push(" ${or_default2(school.clone(), publisher.clone())}, $year.")
+        } else {
+            if !publisher.is_empty() { b.push(" $publisher,") }
+            b.push(" $year.")
+        }
+        b.push(doi_suffix.clone())
+        return b.trim().clone()
+    }
+    b = "$author_str. $title."
+    if !journal.is_empty() {
+        b.push(" $journal")
+        if !volume.is_empty() { b.push(" $volume") }
+        if !pages.is_empty() { b.push(", $pages") }
+        b.push(" ($year).")
+    } else if !publisher.is_empty() || is_thesis {
+        b.push(" ${or_default2(publisher.clone(), school.clone())} ($year).")
+    } else {
+        b.push(" ($year).")
+    }
+    b.push(doi_suffix.clone())
+    b.trim().clone()
+}
+
+pub fn format_citations(entries: Vec<BibEntry>, keys: Vec<str>, style: str) -> Vec<FormattedCitation> {
+    let by_key: Map<str, BibEntry> = Map.new()
+    for e in entries.clone() {
+        if !by_key.contains(e.key.clone()) {
+            by_key.insert(e.key.clone(), e.clone())
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<FormattedCitation> = []
+    for k in keys {
+        if seen.contains(k.clone()) { continue }
+        seen.insert(k.clone())
+        match by_key.get_cloned(k.clone()) {
+            .Some(e) => out.push(FormattedCitation {
+                key: k.clone(), type: std.text.lower(e.typ.clone()),
+                formatted: format_bib(e.clone(), style.clone()), missing: false,
+            }),
+            .None => out.push(FormattedCitation {
+                key: k.clone(), type: "", formatted: "[@$k — not in bibliography]", missing: true,
+            }),
+        }
+    }
+    out
+}

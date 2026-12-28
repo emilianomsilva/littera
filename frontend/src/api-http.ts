@@ -193,6 +193,7 @@ export interface PtySnapshotDto {
   cols: number;
   rows: number;
   cells: PtyCellDto[];
+  changedRows?: number[];
   cursorRow: number;
   cursorCol: number;
   cursorVisible: boolean;
@@ -560,31 +561,37 @@ function subscribeSse(onEvent: (event: string | null, data: string) => void): ()
   const { base, token, window } = conn();
   const ctrl = new AbortController();
   (async () => {
-    try {
-      const res = await fetch(`${base}/v1/events?window=${encodeURIComponent(window)}`, {
-        signal: ctrl.signal,
-        headers: { Authorization: token ? `Bearer ${token}` : "", "X-Window": window, Accept: "text/event-stream" },
-      });
-      if (!res.body) return;
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buf = "";
-      while (!ctrl.signal.aborted) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        let idx: number;
-        while ((idx = buf.indexOf("\n\n")) >= 0) {
-          const chunk = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          const evMatch = chunk.match(/event:\s*(\S+)/);
-          const dataMatch = chunk.match(/data:\s*(.*)/);
-          if (dataMatch) {
-            onEvent(evMatch ? evMatch[1] : null, dataMatch[1]);
+    // Reconnect on stream end/errors (e.g. sidecar restarted) until aborted.
+    while (!ctrl.signal.aborted) {
+      try {
+        const res = await fetch(`${base}/v1/events?window=${encodeURIComponent(window)}`, {
+          signal: ctrl.signal,
+          headers: { Authorization: token ? `Bearer ${token}` : "", "X-Window": window, Accept: "text/event-stream" },
+        });
+        if (res.body) {
+          const reader = res.body.getReader();
+          const dec = new TextDecoder();
+          let buf = "";
+          while (!ctrl.signal.aborted) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            let idx: number;
+            while ((idx = buf.indexOf("\n\n")) >= 0) {
+              const chunk = buf.slice(0, idx);
+              buf = buf.slice(idx + 2);
+              const evMatch = chunk.match(/event:\s*(\S+)/);
+              const dataMatch = chunk.match(/data:\s*(.*)/);
+              if (dataMatch) {
+                onEvent(evMatch ? evMatch[1] : null, dataMatch[1]);
+              }
+            }
           }
         }
-      }
-    } catch { /* aborted or offline */ }
+      } catch { /* aborted or offline */ }
+      if (ctrl.signal.aborted) break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
   })();
   return () => {
     ctrl.abort();
@@ -791,7 +798,17 @@ export async function renderMarkdown(content: string): Promise<string> {
   return r.html;
 }
 
+export async function authorizePath(path: string): Promise<void> {
+  await req("/v1/auth/authorize", { path }).catch(() => {});
+}
+
 export async function pickWorkspaceFolder(): Promise<string | null> {
+  try {
+    const r = await req<{ path?: string | null }>("/v1/dialogs/folder", { title: "Open Workspace Folder" });
+    if (r && typeof r === "object" && Object.prototype.hasOwnProperty.call(r, "path")) {
+      return typeof r.path === "string" && r.path.trim() ? r.path : null;
+    }
+  } catch { /* native dialog unavailable; fall back to manual entry */ }
   const v = await promptDialog({ title: 'Workspace folder path (host)', defaultValue: '' });
   return v && v.trim() ? v.trim() : null;
 }

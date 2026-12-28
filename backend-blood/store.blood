@@ -1,0 +1,494 @@
+namespace littera
+
+pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024
+pub const MAX_WRITE_BYTES: u64 = 100 * 1024 * 1024
+
+pub struct TransferRec {
+    pub document: str,
+    pub source: str,
+    pub target: str,
+    pub token: str,
+}
+
+pub struct WatchEvent {
+    pub kind: str,
+    pub path: str,
+    pub ptyId: u64,
+    pub generation: u64,
+}
+
+pub struct CachedScan {
+    pub at: u64,
+    pub files: FileListResponse,
+    pub notes: Vec<str>,
+}
+
+pub struct CachedTags {
+    pub at: u64,
+    pub tags: Vec<TagCount>,
+}
+
+pub struct CachedGraph {
+    pub at: u64,
+    pub graph: GraphResponse,
+}
+
+pub struct CachedBib {
+    pub at: u64,
+    pub entries: Vec<BibEntry>,
+    pub files: Vec<str>,
+    pub truncated: bool,
+}
+
+pub struct Backend {
+    pub sessionPath: str,
+    pub session: Session,
+    pub files: Set<str>,
+    pub roots: Set<str>,
+    pub recoveryError: Option<str>,
+    pub blocked: bool,
+    pub pendingFiles: Vec<str>,
+    pub transfers: Map<str, TransferRec>,
+    pub quitPending: Set<str>,
+    pub searchGens: Map<str, u64>,
+    pub searchSeq: u64,
+    pub watchRoots: Vec<(str, str)>,
+    pub events: Vec<WatchEvent>,
+    pub ptySeq: u64,
+    pub selfWrites: Map<str, u64>,
+    pub idSeq: u64,
+    pub persistDirty: bool,
+    pub persistFlushReq: u64,
+    pub persistFlushDone: u64,
+    pub scanCache: Map<str, CachedScan>,
+    pub tagsCache: Map<str, CachedTags>,
+    pub graphCache: Map<str, CachedGraph>,
+    pub bibCache: Map<str, CachedBib>,
+    pub typstGen: Map<str, u64>,
+    pub perfLog: Vec<PerfEntry>,
+}
+
+pub fn Backend.empty(sessionPath: str) -> Backend {
+    Backend {
+        sessionPath: sessionPath.clone(),
+        session: Session.empty(),
+        files: Set.new(),
+        roots: Set.new(),
+        recoveryError: .None,
+        blocked: false,
+        pendingFiles: [],
+        transfers: Map.new(),
+        quitPending: Set.new(),
+        searchGens: Map.new(),
+        searchSeq: 0,
+        watchRoots: [],
+        events: [],
+        ptySeq: 0,
+        selfWrites: Map.new(),
+        idSeq: 0,
+        persistDirty: false,
+        persistFlushReq: 0,
+        persistFlushDone: 0,
+        scanCache: Map.new(),
+        tagsCache: Map.new(),
+        graphCache: Map.new(),
+        bibCache: Map.new(),
+        typstGen: Map.new(),
+        perfLog: [],
+    }
+}
+
+// ---- paths ----
+
+pub fn validate_path(p: str) -> Result<(), ApiError> {
+    if p.is_empty() { return err_result(ApiError.new("invalid_path", "Empty path")) }
+    let b: [u8] = p
+    loop (i: u64 = 0) {
+        if i >= b.len { break }
+        if b[i] == 0u8 { return err_result(ApiError.new("invalid_path", "Path contains null byte")) }
+        continue(i + 1)
+    }
+    let is_abs: bool = b[0] == 47u8 || is_windows_abs(p)
+    if !is_abs { return err_result(ApiError.new("invalid_path", "Path must be absolute: $p")) }
+    for seg in p.split("/") {
+        let seg2 = seg.replace("\\", "/")
+        for part in seg2.split("/") {
+            if part == ".." { return err_result(ApiError.new("invalid_path", "Path must not contain '..': $p")) }
+        }
+    }
+    .Ok(())
+}
+
+fn is_windows_abs(p: str) -> bool {
+    let b: [u8] = p
+    if b.len < 3 { return false }
+    let c: u8 = b[0]
+    let letter: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+    letter && b[1] == 58u8 && (b[2] == 47u8 || b[2] == 92u8)
+}
+
+pub fn is_within_base(base: str, target: str) -> bool {
+    let cb = std.path.normalize(base)
+    let ct = std.path.normalize(target)
+    if ct == cb { return true }
+    let prefix = if cb.ends_with("/") { cb.clone() } else { "$cb/" }
+    ct.starts_with(prefix)
+}
+
+pub fn base_name(p: str) -> str {
+    let n = p.trim().clone()
+    let t = if n.ends_with("/") && n.len() > 1 { slice_str(n.clone(), 0, n.len() - 1) } else { n.clone() }
+    if t.is_empty() { return "" }
+    let parent = std.path.parent(t.clone()) catch { _ => return t.clone() }
+    let plen = parent.len()
+    if plen == 0 { return t.clone() }
+    if parent == "/" { return slice_str(t.clone(), 1, t.len()) }
+    if plen + 1 >= t.len() { return t.clone() }
+    slice_str(t.clone(), plen + 1, t.len())
+}
+
+pub fn parent_of(p: str) -> str {
+    let parent = std.path.parent(p) catch { _ => return "/" }
+    parent
+}
+
+pub fn extension_of(p: str) -> str {
+    let name = base_name(p)
+    let idx = name.find(".") catch { _ => return "" }
+    if idx == 0 { "" } else { slice_str(name.clone(), idx, name.len()) }
+}
+
+pub fn has_suffix_fold(p: str, suffix: str) -> bool {
+    std.text.lower(p).ends_with(std.text.lower(suffix))
+}
+
+pub fn is_markdown_path(p: str) -> bool {
+    has_suffix_fold(p, ".md") || has_suffix_fold(p, ".markdown") || has_suffix_fold(p, ".mdown")
+        || has_suffix_fold(p, ".mkdn") || has_suffix_fold(p, ".mdwn") || has_suffix_fold(p, ".mdtxt")
+        || has_suffix_fold(p, ".mdtext")
+}
+
+pub fn is_typst_path(p: str) -> bool {
+    has_suffix_fold(p, ".typ")
+}
+
+pub fn is_note_path(p: str) -> bool {
+    is_markdown_path(p) || has_suffix_fold(p, ".txt") || is_typst_path(p)
+}
+
+pub fn strip_file_url(raw: str) -> str {
+    let t = raw.trim()
+    if !std.text.lower(t).starts_with("file://") { return raw.clone() }
+    let rest = slice_str(t.clone(), 7, t.len())
+    let rest2 = if rest.starts_with("localhost") { slice_str(rest.clone(), 9, rest.len()) } else { rest.clone() }
+    if rest2.starts_with("/") { rest2.clone() } else { "/$rest2" }
+}
+
+pub fn version_of(text: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(text)
+    let digits: [u8] = "0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for idx in 0..32 {
+        let byte: u8 = digest[idx]
+        out.push_byte(digits[(byte / 16u8).to_u64()])
+        out.push_byte(digits[(byte % 16u8).to_u64()])
+    }
+    out.to_str() catch { _ => "" }
+}
+
+pub fn hex_of(bytes: [u8]) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for idx in 0..bytes.len {
+        let byte: u8 = bytes[idx]
+        out.push_byte(digits[(byte / 16u8).to_u64()])
+        out.push_byte(digits[(byte % 16u8).to_u64()])
+    }
+    out.to_str() catch { _ => "" }
+}
+
+// ---- fs primitives ----
+
+pub fn io_message(e: std.sys.IoError) -> str {
+    if e.path.is_empty() { "io error" } else { e.path.clone() }
+}
+
+pub fn canonical(path: str) -> Result<str, ApiError> needs { std.sys.Fs } {
+    let v = validate_path(path.clone())
+    if v is .Err(e) { return .Err(e) }
+    let info = std.sys.Fs.stat(path) catch { _ => return canonical_missing(path.clone()) }
+    if info.kind == .Symlink {
+        let r = std.sys.Fs.resolve(path) catch { _ => return err_result(ApiError.new("invalid_path", "Dangling symlink is not allowed")) }
+        return .Ok(r)
+    }
+    let r = std.sys.Fs.resolve(path) catch { e => return err_result(ApiError.io(io_message(e))) }
+    .Ok(r)
+}
+
+pub fn canonical_missing(path: str) -> Result<str, ApiError> needs { std.sys.Fs } {
+    let base = base_name(path.clone())
+    if base.is_empty() || base == "." || base == "/" {
+        return err_result(ApiError.new("invalid_path", "Missing filename"))
+    }
+    let parent = parent_of(path.clone())
+    let cp = std.sys.Fs.resolve(parent) catch { _ => return err_result(ApiError.new("invalid_path", "Missing parent")) }
+    .Ok(std.path.join(cp, base))
+}
+
+pub fn read_file_safe(path: str) -> Result<str, ApiError> needs { std.sys.Fs } {
+    let v = validate_path(path.clone())
+    if v is .Err(e) { return .Err(e) }
+    let info = std.sys.Fs.stat(path) catch { e => return err_result(ApiError.io("Failed to stat file: ${io_message(e)}")) }
+    if info.len > MAX_FILE_BYTES {
+        return err_result(ApiError.io("File exceeds the 100 MB size limit"))
+    }
+    let t = std.sys.Fs.read_text(path) catch { std.sys.IoError { path, kind: _ } => return err_result(ApiError.io(if path.is_empty() { "io error" } else { path })), std.Malformed { .. } => return err_result(ApiError.io("invalid utf-8")) }
+    .Ok(t)
+}
+
+pub fn atomic_write_text(path: str, text: str) -> Result<(), ApiError> needs { std.sys.Fs } {
+    atomic_write_bytes(path, std.bytes.of_str(text))
+}
+
+pub fn atomic_write_bytes(path: str, bytes: Vec<u8>) -> Result<(), ApiError> needs { std.sys.Fs } {
+    let tmp = "$path.littera-tmp"
+    let _w = std.sys.Fs.write(tmp.clone(), bytes) catch { e => return err_result(ApiError.io(io_message(e))) }
+    let _r = std.sys.Fs.rename(tmp.clone(), path) catch { e => {
+        std.sys.Fs.remove(tmp) catch { _ => () }
+        return err_result(ApiError.io(io_message(e)))
+    } }
+    .Ok(())
+}
+
+pub fn mark_self_write(mut b: Backend, path: str, now_ns: u64) {
+    b.scanCache = Map.new()
+    b.tagsCache = Map.new()
+    b.graphCache = Map.new()
+    b.bibCache = Map.new()
+    b.selfWrites.insert(std.path.normalize(path), now_ns)
+    if b.selfWrites.len() > 512 {
+        let stale: Vec<str> = []
+        b.selfWrites.for_each({ k, t =>
+            if now_ns > t && now_ns - t > 2_000_000_000 { stale.push(k.clone()) }
+        })
+        for k in stale { b.selfWrites.remove(k) }
+    }
+}
+
+pub fn is_recent_self_write(b: Backend, path: str, now_ns: u64) -> bool {
+    match b.selfWrites.get_cloned(std.path.normalize(path)) {
+        .Some(t) => now_ns <= t.saturating_add(2_000_000_000),
+        .None => false,
+    }
+}
+
+// ---- session load / persist ----
+
+pub fn load_backend(session_path: str) -> Backend needs { std.sys.Fs } {
+    let b = Backend.empty(session_path.clone())
+    let exists = std.sys.Fs.exists(session_path) catch { _ => false }
+    if !exists { return b }
+    let raw = std.sys.Fs.read(session_path) catch { _ => return b }
+    let text = std.text.from_utf8(raw.clone()) catch { _ => "{" }
+    let sess = std.json.decode<Session>(text) catch { _ => return corrupt_backend(move b.clone(), session_path.clone(), raw) }
+    if sess.version != 1 { return corrupt_backend(move b.clone(), session_path.clone(), raw) }
+    b.session = sess
+    fixup_loaded(mut b)
+    b
+}
+
+fn corrupt_backend(move b: Backend, session_path: str, raw: Vec<u8>) -> Backend needs { std.sys.Fs } {
+    b.blocked = true
+    let backup = "$session_path.corrupt-backup"
+    let _saved = std.sys.Fs.write(backup, raw) catch { _ => { b.recoveryError = .Some("Recovery backup failed: $backup"); return b } }
+    b.recoveryError = .Some("Recovery data is invalid; the original has been preserved")
+    b
+}
+
+fn fixup_loaded(mut b: Backend) needs { std.sys.Fs } {
+    let _i: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= b.session.documents.len() { break }
+        match b.session.documents.get_cloned(i) {
+            .Some(doc) => {
+                let doc2 = fixup_doc(doc)
+                let keep_doc = doc2.doc.clone()
+                let _old = b.session.documents.replace(i, move doc2.doc) catch { _ => keep_doc }
+                if doc2.canonical is .Some(cp) { b.files.insert(cp) }
+            }
+            .None => {}
+        }
+        continue(i + 1)
+    }
+    let ws_keys: Vec<str> = []
+    for k in b.session.workspaceByWindow.keys_view() {
+        ws_keys.push(k.clone())
+    }
+    for ws in ws_keys.clone() {
+        match canonical(ws.clone()) {
+            .Ok(cp) => { b.roots.insert(cp) }
+            .Err(_) => {}
+        }
+    }
+    b.session.workspacesByWindow.for_each({ _, list =>
+        for ws in list.clone() {
+            match canonical(ws.clone()) {
+                .Ok(cp) => { b.roots.insert(cp) }
+                .Err(_) => {}
+            }
+        }
+    })
+}
+
+struct FixedDoc {
+    doc: Document,
+    canonical: Option<str>,
+}
+
+fn fixup_doc(doc: Document) -> FixedDoc needs { std.sys.Fs } {
+    match doc.path.clone() {
+        .None => FixedDoc { doc: doc.clone(), canonical: .None },
+        .Some(p) => {
+            let cp = canonical(p.clone())
+            match cp {
+                .Ok(cpath) => {
+                    let d = doc.clone()
+                    d.path = .Some(cpath.clone())
+                    match read_file_safe(cpath.clone()) {
+                        .Ok(txt) => {
+                            let was_clean: bool = d.text == d.savedText
+                            if was_clean || d.text == txt {
+                                let v = version_of(txt.clone())
+                                d.text = txt.clone()
+                                d.savedText = txt
+                                d.diskVersion = .Some(v)
+                            }
+                            FixedDoc { doc: d, canonical: .Some(cpath) }
+                        }
+                        .Err(_) => {
+                            d.diskVersion = .None
+                            d.savedText = ""
+                            FixedDoc { doc: d, canonical: .Some(cpath) }
+                        }
+                    }
+                }
+                .Err(_) => FixedDoc { doc: doc.clone(), canonical: .None },
+            }
+        }
+    }
+}
+
+pub fn is_authorized_cp(b: Backend, cp: str) -> bool {
+    if b.files.contains(cp) { return true }
+    for r in b.roots.items_view() {
+        if is_within_base(r.clone(), cp.clone()) { return true }
+    }
+    false
+}
+
+pub fn authorized(b: Backend, p: str) -> Result<str, ApiError> needs { std.sys.Fs } {
+    let cp = canonical(p.clone())
+    match cp {
+        .Ok(c) => {
+            if is_authorized_cp(b, c.clone()) { .Ok(c) } else { err_result(ApiError.new("unauthorized", "Choose this file or folder in the file dialog first")) }
+        }
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+pub fn authorize_file(mut b: Backend, p: str) -> Result<str, ApiError> needs { std.sys.Fs } {
+    let cp = canonical(p.clone())
+    match cp {
+        .Ok(c) => {
+            b.files.insert(c.clone())
+            .Ok(c)
+        }
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+pub fn compact_session(s: Session) -> Session {
+    let out = s.clone()
+    out.version = 1
+    let _i: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= out.documents.len() { break }
+        match out.documents.get_cloned(i) {
+            .Some(doc) => {
+                if doc.path.is_some() && doc.text == doc.savedText {
+                    let d = doc.clone()
+                    d.text = ""
+                    d.savedText = ""
+                    let keep_d = d.clone()
+                    let _old2 = out.documents.replace(i, move d) catch { _ => keep_d }
+                }
+            }
+            .None => {}
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn persist_backend(b: Backend) -> Result<(), ApiError> needs { std.sys.Fs } {
+    if b.blocked { return .Ok(()) }
+    let parent = parent_of(b.sessionPath.clone())
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch { _ => () }
+    }
+    let text = std.json.encode(compact_session(b.session.clone()))
+    atomic_write_text(b.sessionPath.clone(), text)
+}
+
+pub fn window_or_main(w: str) -> str {
+    if w.is_empty() { "main" } else { w.clone() }
+}
+
+pub fn bootstrap_window(b: Backend, window: str) -> BootstrapState {
+    let win = window_or_main(window)
+    let docs: Vec<Document> = []
+    for d in b.session.documents.clone() {
+        if d.owner == win { docs.push(d.clone()) }
+    }
+    let active: Option<str> = match b.session.activeByWindow.get_cloned(win) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+    let ws: Option<str> = match b.session.workspaceByWindow.get_cloned(win) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+    let workspaces: Vec<str> = b.session.workspacesByWindow.get_cloned(win) ?? []
+    if workspaces.is_empty() {
+        match ws.clone() {
+            .Some(w) => workspaces.push(w),
+            .None => {}
+        }
+    }
+    let open_tabs: Vec<str> = b.session.openTabs.get_cloned(win) ?? []
+    let pane: Option<PaneState> = b.session.paneState.get_cloned(win)
+    BootstrapState {
+        documents: docs,
+        activeId: active,
+        workspace: ws,
+        workspaces,
+        themeId: b.session.themeId.clone(),
+        language: b.session.language.clone(),
+        openTabs: open_tabs,
+        paneState: pane,
+        writingGoal: b.session.writingGoal,
+        recoveryError: b.recoveryError.clone(),
+    }
+}
+
+pub fn is_openable_path(p: str) -> bool {
+    is_markdown_path(p) || is_typst_path(p)
+}
+
+pub fn is_self_write_in(writes: Map<str, u64>, path: str, now_ns: u64) -> bool {
+    let key = std.path.normalize(path)
+    match writes.get_view(key.clone()) {
+        .Some(t) => now_ns <= t.saturating_add(2_000_000_000),
+        .None => false,
+    }
+}

@@ -164,8 +164,8 @@ run_priv() {
 cleanup() {
   [[ -n "$WORK" ]] && rm -rf "$WORK"
   [[ -n "$CHECKOUT" ]] && rm -rf "$CHECKOUT"
-  if [[ -n "$TMP_BIN" || -n "$TMP_DESKTOP" || -n "$TMP_ICON" || -n "$TMP_SVG" ]]; then
-    run_priv rm -f "$TMP_BIN" "$TMP_DESKTOP" "$TMP_ICON" "$TMP_SVG" 2>/dev/null || true
+  if [[ -n "$TMP_BIN" || -n "$TMP_DESKTOP" || -n "$TMP_ICON" || -n "$TMP_SVG" || -n "${TMP_BLOOD:-}" ]]; then
+    run_priv rm -f "$TMP_BIN" "$TMP_DESKTOP" "$TMP_ICON" "$TMP_SVG" "${TMP_BLOOD:-}" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
@@ -201,6 +201,11 @@ else
     fi
     npm run build
   )
+
+  log "Building Blood sidecar (embedded into littera)..."
+  command -v blood >/dev/null 2>&1 || die "blood compiler is required to build littera-blood"
+  mkdir -p "$ROOT/bin"
+  (cd "$ROOT/backend-blood" && blood build littera.main -o "$ROOT/bin/littera-blood")
 
   log "Building Littera binary..."
   (
@@ -240,7 +245,7 @@ Icon=$APP_ID
 Terminal=false
 Categories=Development;
 Keywords=typst;markdown;editor;ide;notes;zettelkasten;
-MimeType=text/markdown;text/x-markdown;text/typst;text/plain;
+MimeType=text/typst;
 StartupNotify=true
 StartupWMClass=$APP_ID
 EOF
@@ -256,6 +261,7 @@ TMP_SVG="$SCALABLE_ICONDIR/.$APP_ID.svg.install.$$"
 
 run_priv cp "$BUILT_BIN" "$TMP_BIN"
 run_priv chmod 0755 "$TMP_BIN"
+run_priv rm -f "$BINDIR/littera-blood"
 run_priv cp "$WORK/$DESKTOP_NAME" "$TMP_DESKTOP"
 run_priv chmod 0644 "$TMP_DESKTOP"
 run_priv cp "$ICON_SRC" "$TMP_ICON"

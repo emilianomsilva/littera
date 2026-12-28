@@ -1,0 +1,750 @@
+namespace littera
+
+pub fn clip_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    slice_str(s.clone(), 0, max_bytes)
+}
+
+pub fn trim_set(s: str, set: str) -> str {
+    let b: [u8] = s
+    let lo: u64 = 0
+    loop {
+        if lo >= b.len { break }
+        let c: u8 = b[lo]
+        let w: u64 = if c < 128u8 { 1 } else if c < 224u8 { 2 } else if c < 240u8 { 3 } else { 4 }
+        let next: u64 = if lo + w > b.len { b.len } else { lo + w }
+        let ch = slice_str(s.clone(), lo, next)
+        if ch.is_empty() { break }
+        if !set.contains(ch.clone()) { break }
+        lo = next
+    }
+    let hi: u64 = b.len
+    loop {
+        if hi <= lo { break }
+        let last_start = s.floor_char_boundary(hi - 1)
+        if last_start < lo { break }
+        let ch = slice_str(s.clone(), last_start, hi)
+        if ch.is_empty() { break }
+        if !set.contains(ch.clone()) { break }
+        hi = last_start
+    }
+    slice_str(s.clone(), lo, hi)
+}
+
+pub fn count_syllables(word: str) -> i64 {
+    let w = std.text.lower(trim_set(word.clone(), " \t\n\r.,;:!?()[]{}\"'"))
+    if w.is_empty() { return 0 }
+    let n: i64 = 0
+    let prev_vowel: bool = false
+    for c in w.chars() {
+        let is_v: bool = c == 97 || c == 101 || c == 105 || c == 111 || c == 117 || c == 121
+            || c == 224 || c == 225 || c == 226 || c == 227 || c == 233 || c == 234 || c == 237
+            || c == 243 || c == 244 || c == 245 || c == 250 || c == 252
+        if is_v && !prev_vowel { n = n + 1 }
+        prev_vowel = is_v
+    }
+    if w.ends_with("e") && n > 1 { n = n - 1 }
+    if (w.ends_with("es") || w.ends_with("ed")) && n > 1 { n = n - 1 }
+    if n == 0 { 1 } else { n }
+}
+
+pub fn round1(x: f64) -> f64 {
+    let scaled: f64 = x * 10.0
+    let r: f64 = if scaled >= 0.0 { (scaled + 0.5).floor() } else { (scaled - 0.5).ceil() }
+    r / 10.0
+}
+
+pub fn readability_scores(text: str) -> Readability {
+    let clean_count: i64 = 0
+    let syll: i64 = 0
+    for w in fields_ws(text.clone()) {
+        let t = trim_set(w.clone(), ".,;:!?()[]{}\"'“”‘’—–-…")
+        if t.is_empty() { continue }
+        clean_count = clean_count + 1
+        syll = syll + count_syllables(t.clone())
+    }
+    let sent: i64 = 0
+    let tb: [u8] = text
+    for idx in 0..tb.len {
+        let c: u8 = tb[idx]
+        if c == 46u8 || c == 33u8 || c == 63u8 { sent = sent + 1 }
+    }
+    if sent == 0 && clean_count > 0 { sent = 1 }
+    if clean_count == 0 {
+        return Readability { words: 0, sentences: sent, flesch: 0.0, grade: 0.0 }
+    }
+    let wps: f64 = clean_count.to_f64() / sent.to_f64()
+    let spw: f64 = syll.to_f64() / clean_count.to_f64()
+    let flesch: f64 = round1(206.835 - 1.015 * wps - 84.6 * spw)
+    if flesch > 100.0 { flesch = 100.0 }
+    if flesch < 0.0 { flesch = 0.0 }
+    let grade: f64 = round1(0.39 * wps + 11.8 * spw - 15.59)
+    Readability { words: clean_count, sentences: sent, flesch, grade }
+}
+
+pub fn dict_for(lang: str) -> str {
+    let l = std.text.lower(lang.trim().clone())
+    if l.starts_with("pt") { return "pt_BR" }
+    if l.starts_with("es") { return "es_ES" }
+    if l.starts_with("de") { return "de_DE" }
+    if l.starts_with("fr") { return "fr_FR" }
+    "en_US"
+}
+
+pub fn aspell_lang(lang: str) -> str {
+    let l = std.text.lower(lang.trim().clone())
+    if l.starts_with("pt") { "pt_BR" } else { "en" }
+}
+
+pub fn parse_pipe_output(out: str) -> Vec<SpellIssue> {
+    let res: Vec<SpellIssue> = []
+    let seen: Set<str> = Set.new()
+    for line0 in out.split("\n") {
+        let line = strip_cr(line0.clone())
+        if line.is_empty() { continue }
+        let b: [u8] = line.clone()
+        if b[0] == 42u8 || b[0] == 43u8 || b[0] == 45u8 { continue }
+        if b[0] != 38u8 && b[0] != 35u8 { continue }
+        if res.len() >= 200 { break }
+        let fields = line.split(" ")
+        if fields.len() < 3 { continue }
+        let word = fields.get_cloned(1)
+        match word {
+            .Some(w) => {
+                let lw = std.text.lower(w.clone())
+                if seen.contains(lw.clone()) { continue }
+                seen.insert(lw)
+                let suggs: Vec<str> = []
+                if b[0] == 38u8 {
+                    let colon = (line.find(":") catch { _ => line.len() + 1 })
+                    if colon <= line.len() {
+                        let rest = slice_str(line.clone(), colon + 1, line.len())
+                        for s0 in rest.split(",") {
+                            let s = s0.trim().clone()
+                            if !s.is_empty() {
+                                suggs.push(s.clone())
+                            }
+                            if suggs.len() >= 5 { break }
+                        }
+                    }
+                }
+                res.push(SpellIssue { word: w.clone(), suggestions: suggs.clone() })
+            }
+            .None => {}
+        }
+    }
+    res
+}
+
+pub fn run_pipe_tool(bin: str, args: Vec<str>, text: str) -> Option<Vec<SpellIssue>> needs { std.sys.Process } {
+    let cmd = make_cmd(bin.clone(), args.clone(), "", 30_000_000_000)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { _ => return .None }
+    let _w = child.write_all(text.clone()) catch { _ => () }
+    child.close_stdin()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stdout_some(mut buf) catch { _ => break }
+        if n == 0 { break }
+    }
+    let out = child.close() catch { _ => return .None }
+    .Some(parse_pipe_output(buf.to_str() catch { _ => out.stdout.clone() }))
+}
+
+pub fn spell_check(text: str, lang: str) -> Vec<SpellIssue> needs { std.sys.Fs, LocalEnv, std.sys.Process } {
+    let clipped = clip_utf8(text.clone(), 200 * 1024)
+    match lookup_bin("hunspell") {
+        .Some(bin) => {
+            match run_pipe_tool(bin.clone(), ["-a", "-d", dict_for(lang.clone())], clipped.clone()) {
+                .Some(r) => return r,
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match lookup_bin("aspell") {
+        .Some(bin) => {
+            match run_pipe_tool(bin.clone(), ["-a", "--lang=${aspell_lang(lang.clone())}"], clipped.clone()) {
+                .Some(r) => return r,
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    []
+}
+
+pub fn percent_encode(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for idx in 0..b.len {
+        let c: u8 = b[idx]
+        let safe: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+            || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+        if safe {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_str(hex_of([c]))
+        }
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+pub fn lt_lang(lang: str) -> str {
+    let l = std.text.lower(lang.trim().clone())
+    if l.starts_with("pt") { return "pt-BR" }
+    if l.starts_with("es") { return "es" }
+    if l.starts_with("de") { return "de-DE" }
+    if l.starts_with("fr") { return "fr" }
+    "en-US"
+}
+
+pub fn lt_alive() -> bool needs { http.Client } {
+    let req = http.ClientRequest.get("http://localhost:8081/v2/languages")
+        .with_timeout(http.ClientTimeout { total_ms: 1500 })
+    let resp = http.Client.execute(req) catch { _ => return false }
+    resp.status == 200
+}
+
+pub fn lt_check(text: str, lang: str) -> Vec<WritingIssue> needs { http.Client } {
+    if text.trim().is_empty() { return [] }
+    let clipped = clip_utf8(text.clone(), 20 * 1024)
+    let form = "text=${percent_encode(clipped.clone())}&language=${percent_encode(lt_lang(lang.clone()))}&enabledOnly=false"
+    let base_req = http.ClientRequest.post("http://localhost:8081/v2/check")
+        .with_timeout(http.ClientTimeout { total_ms: 8000 })
+    let req = base_req.with_header("Content-Type", "application/x-www-form-urlencoded") catch { _ => return [] }
+    let req2 = req.with_text_body(form.clone())
+    let resp = http.Client.execute(req2) catch { _ => return [] }
+    if resp.status != 200 { return [] }
+    let body = resp.text() catch { _ => return [] }
+    parse_lt_response(body.clone(), clipped.clone())
+}
+
+pub fn parse_lt_response(body: str, text: str) -> Vec<WritingIssue> {
+    let cur = std.json.Cursor.new(body.clone())
+    let matches = cur.field("matches") catch { _ => return [] }
+    let line_starts: Vec<i64> = [0]
+    let rune_idx: i64 = 0
+    let tb: [u8] = text.clone()
+    for idx in 0..tb.len {
+        let c: u8 = tb[idx]
+        if c < 128u8 || c >= 192u8 {
+            rune_idx = rune_idx + 1
+            if c == 10u8 { line_starts.push(rune_idx) }
+        }
+    }
+    let out: Vec<WritingIssue> = []
+    let mc = matches
+    loop {
+        if out.len() >= 100 { break }
+        let item = mc.next_elem() catch { _ => break }
+        match item {
+            .None => break,
+            .Some(el) => {
+                let msg = (el.str_or("shortMessage", "") ?? "").trim().clone()
+                if msg.is_empty() {
+                    msg = (el.str_or("message", "") ?? "").trim().clone()
+                }
+                if msg.is_empty() { msg = "Style suggestion" }
+                let off = el.i64_or("offset", 0) ?? 0
+                let len_v = el.i64_or("length", 0) ?? 0
+                let (line, col) = lt_line_col(line_starts.clone(), rune_idx, off)
+                let suggs: Vec<str> = []
+                let reps = el.field("replacements") catch { _ => std.json.Cursor.new("[]") }
+                let rc = reps
+                loop {
+                    if suggs.len() >= 5 { break }
+                    let ritem = rc.next_elem() catch { _ => break }
+                    match ritem {
+                        .Some(r) => {
+                            let v = (r.str_or("value", "") ?? "").clone()
+                            if !v.trim().is_empty() {
+                                suggs.push(v.clone())
+                            }
+                        }
+                        .None => break,
+                    }
+                }
+                out.push(WritingIssue { line, column: col, length: len_v, message: msg, suggestions: suggs.clone() })
+            }
+        }
+    }
+    out
+}
+
+pub fn lt_line_col(starts: Vec<i64>, total: i64, off_in: i64) -> (i64, i64) {
+    let off: i64 = off_in
+    if off < 0 { off = 0 }
+    if off > total { off = total }
+    let lo: u64 = 0
+    let hi: u64 = if starts.is_empty() { 0 } else { starts.len() - 1 }
+    loop {
+        if lo >= hi { break }
+        let mid: u64 = (lo + hi + 1) / 2
+        let mv = starts.get_cloned(mid)
+        match mv {
+            .Some(v) => {
+                if v <= off {
+                    lo = mid
+                } else {
+                    hi = mid - 1
+                }
+            }
+            .None => break,
+        }
+    }
+    let start_v = starts.get_cloned(lo)
+    match start_v {
+        .Some(sv) => (lo.to_i64() + 1, off - sv + 1),
+        .None => (1, off + 1),
+    }
+}
+
+pub fn col_of(line: str, byte_idx_in: u64) -> i64 {
+    let byte_idx: u64 = byte_idx_in
+    if byte_idx > line.len() { byte_idx = line.len() }
+    rune_count(slice_str(line.clone(), 0, byte_idx)).to_i64() + 1
+}
+
+pub fn lint_lines(text: str) -> Vec<str> {
+    clip_utf8(text.clone(), 512 * 1024).split("\n")
+}
+
+pub fn trailing_ws(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    let i: u64 = b.len
+    loop {
+        if i == 0 { break }
+        let c: u8 = b[i - 1]
+        if c == 32u8 || c == 9u8 {
+            n = n + 1
+            i = i - 1
+            continue
+        }
+        break
+    }
+    n
+}
+
+pub fn is_frontmatter_edge(lines: Vec<str>, idx: u64) -> bool {
+    if idx <= 1 { return true }
+    let first = lines.get_view(0)
+    match first {
+        .Some(f) => {
+            if f.trim() != "---" { return false }
+        }
+        .None => return false,
+    }
+    for j in 1..idx {
+        match lines.get_cloned(j) {
+            .Some(ln) => {
+                let t = ln.trim()
+                if t == "---" || t == "..." { return false }
+            }
+            .None => {}
+        }
+    }
+    true
+}
+
+pub fn fence_run(trimmed: str) -> u64 {
+    let b: [u8] = trimmed
+    if b.is_empty() { return 0 }
+    let c: u8 = b[0]
+    if c != 96u8 && c != 126u8 { return 0 }
+    let n: u64 = 0
+    for idx in 0..b.len {
+        if b[idx] == c {
+            n = n + 1
+        } else {
+            break
+        }
+    }
+    if n >= 3 { n } else { 0 }
+}
+
+pub fn push_issue(mut out: Vec<WritingIssue>, rule: str, line: i64, col: i64, len_v: i64, msg: str, suggs: Vec<str>) {
+    if out.len() >= 100 { return }
+    out.push(WritingIssue { line, column: col, length: len_v, message: "[$rule] $msg", suggestions: suggs.clone() })
+}
+
+pub fn lint_markdown(root: str, text: str) -> Vec<WritingIssue> needs { std.sys.Fs } {
+    let out: Vec<WritingIssue> = []
+    let lines = lint_lines(text.clone())
+    let in_fence: bool = false
+    let prev_blank: bool = false
+    let prev_level: i64 = 0
+    let idx: u64 = 0
+    for line0 in lines.clone() {
+        let ln = idx + 1
+        let trimmed = strip_cr(line0.clone())
+        let trimmed_t = trimmed.trim().clone()
+        if fence_run(trimmed_t.clone()) > 0 {
+            if !in_fence {
+                if idx > 0 {
+                    let prev = lines.get_view(idx - 1)
+                    match prev {
+                        .Some(p) => {
+                            if !p.trim().is_empty() && !is_frontmatter_edge(lines.clone(), idx) {
+                                push_issue(mut out, "MD031", ln.to_i64(), 1, trimmed.len().to_i64(), "Fenced code block should be surrounded by blank lines", [])
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            } else {
+                match lines.get_view(idx + 1) {
+                    .Some(nx) => {
+                        if !nx.trim().is_empty() {
+                            push_issue(mut out, "MD031", ln.to_i64(), 1, trimmed.len().to_i64(), "Fenced code block should be surrounded by blank lines", [])
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            in_fence = !in_fence
+            prev_blank = false
+            idx = idx + 1
+            continue
+        }
+        if in_fence {
+            idx = idx + 1
+            continue
+        }
+        let rest_ws: u64 = trailing_ws(trimmed.clone())
+        if rest_ws > 0 && rest_ws != 2 {
+            push_issue(mut out, "MD009", ln.to_i64(), col_of(trimmed.clone(), trimmed.len() - rest_ws), rest_ws.to_i64(), "Trailing whitespace", [])
+        }
+        let blank: bool = trimmed.trim().is_empty()
+        if blank && prev_blank {
+            push_issue(mut out, "MD012", ln.to_i64(), 1, 1, "Multiple consecutive blank lines", [])
+            prev_blank = true
+            idx = idx + 1
+            continue
+        }
+        prev_blank = blank
+        if blank {
+            idx = idx + 1
+            continue
+        }
+        let no_space: bool = atx_no_space(trimmed.clone())
+        if no_space && !trimmed_t.starts_with("#!") {
+            let sug = heading_fix(trimmed_t.clone())
+            push_issue(mut out, "MD018", ln.to_i64(), 1, 1, "Missing space after # in ATX heading", [sug])
+        }
+        match heading_parse(trimmed.clone()) {
+            .Some((level, title)) => {
+                if prev_level > 0 && level > prev_level + 1 {
+                    push_issue(mut out, "MD001", ln.to_i64(), 1, level, "Heading level should only increment by one", [])
+                }
+                prev_level = level
+                let t = title.trim().clone()
+                if !t.is_empty() {
+                    let last_b: [u8] = t.clone()
+                    let lc: u8 = last_b[t.floor_char_boundary(t.len() - 1)]
+                    if lc == 46u8 || lc == 44u8 || lc == 59u8 || lc == 58u8 || lc == 33u8 {
+                        push_issue(mut out, "MD026", ln.to_i64(), col_of(trimmed.clone(), trimmed.len() - 1), 1, "Trailing punctuation in heading", [])
+                    }
+                }
+            }
+            .None => {}
+        }
+        lint_bare_url(trimmed.clone(), ln.to_i64(), mut out)
+        idx = idx + 1
+    }
+    let in_f2: bool = false
+    let idx2: u64 = 0
+    for line0 in lines.clone() {
+        let trimmed = strip_cr(line0.clone())
+        let tt = trimmed.trim().clone()
+        if fence_run(tt.clone()) > 0 {
+            if !in_f2 {
+                let run_len = fence_run(tt.clone())
+                let rest = slice_str(tt.clone(), run_len, tt.len()).trim().clone()
+                if rest.is_empty() {
+                    push_issue(mut out, "MD040", (idx2 + 1).to_i64(), 1, trimmed.len().to_i64(), "Fenced code block should have a language", [])
+                }
+            }
+            in_f2 = !in_f2
+        }
+        idx2 = idx2 + 1
+    }
+    if lines.len() > 1 {
+        let last = lines.get_cloned(lines.len() - 1)
+        match last {
+            .Some(l) => {
+                if !l.trim().is_empty() {
+                    push_issue(mut out, "MD047", lines.len().to_i64(), col_of(l.clone(), l.len()), 1, "File should end with a single newline", [])
+                }
+            }
+            .None => {}
+        }
+    }
+    if !root.trim().is_empty() {
+        let stems = note_stems(root.clone())
+        if !stems.is_empty() {
+            let in_f3: bool = false
+            let idx3: u64 = 0
+            for line0 in lines.clone() {
+                let trimmed = strip_cr(line0.clone())
+                let tr = trimmed.trim().clone()
+                if tr.starts_with("```") || tr.starts_with("~~~") {
+                    in_f3 = !in_f3
+                    idx3 = idx3 + 1
+                    continue
+                }
+                if !in_f3 {
+                    lint_wikilinks(trimmed.clone(), (idx3 + 1).to_i64(), stems.clone(), mut out)
+                }
+                idx3 = idx3 + 1
+            }
+        }
+    }
+    out
+}
+
+pub fn atx_no_space(trimmed: str) -> bool {
+    let t = trimmed.trim_start().clone()
+    let b: [u8] = t
+    let hashes: u64 = 0
+    for idx in 0..b.len {
+        if b[idx] == 35u8 {
+            hashes = hashes + 1
+        } else {
+            break
+        }
+    }
+    hashes >= 1 && hashes <= 6 && hashes < b.len && b[hashes] != 32u8 && b[hashes] != 9u8
+}
+
+pub fn heading_fix(trimmed: str) -> str {
+    let pos = (trimmed.find("#") catch { _ => 0 })
+    let after_hashes: u64 = pos + 1
+    "${slice_str(trimmed.clone(), 0, after_hashes)} ${slice_str(trimmed.clone(), after_hashes, trimmed.len())}"
+}
+
+pub fn heading_parse(trimmed: str) -> Option<(i64, str)> {
+    let b: [u8] = trimmed.clone()
+    let hashes: u64 = 0
+    for idx in 0..b.len {
+        if b[idx] == 35u8 {
+            hashes = hashes + 1
+        } else {
+            break
+        }
+    }
+    if hashes < 1 || hashes > 6 { return .None }
+    if hashes >= b.len { return .None }
+    if b[hashes] != 32u8 && b[hashes] != 9u8 { return .None }
+    let title = slice_str(trimmed.clone(), hashes, trimmed.len()).trim().clone()
+    .Some((hashes.to_i64(), title))
+}
+
+pub fn lint_bare_url(trimmed: str, ln: i64, mut out: Vec<WritingIssue>) {
+    let pos: u64 = 0
+    loop {
+        let rest = slice_str(trimmed.clone(), pos, trimmed.len())
+        let h1 = (rest.find("http://") catch { _ => rest.len() + 1 })
+        let h2 = (rest.find("https://") catch { _ => rest.len() + 1 })
+        let rel: u64 = if h1 < h2 { h1 } else { h2 }
+        if rel > rest.len() { break }
+        let start: u64 = pos + rel
+        let end: u64 = start
+        let tb: [u8] = trimmed.clone()
+        loop {
+            if end >= tb.len { break }
+            let c: u8 = tb[end]
+            if c == 32u8 || c == 9u8 || c == 60u8 || c == 62u8 || c == 40u8 || c == 41u8 { break }
+            end = end + 1
+        }
+        let before = slice_str(trimmed.clone(), 0, start)
+        let inside_link: bool = before.ends_with("](")
+        let inside_angle: bool = {
+            let lt = (before.find("<") catch { _ => before.len() + 1 })
+            lt <= before.len() && !before.contains(">")
+        }
+        if !inside_link && !inside_angle {
+            let url = slice_str(trimmed.clone(), start, end)
+            push_issue(mut out, "MD034", ln, col_of(trimmed.clone(), start), (end - start).to_i64(), "Bare URL used", ["<$url>"])
+            return
+        }
+        pos = end
+    }
+}
+
+pub fn lint_wikilinks(line: str, ln: i64, stems: Set<str>, mut out: Vec<WritingIssue>) {
+    let b: [u8] = line.clone()
+    let i: u64 = 0
+    loop {
+        if i + 1 >= b.len { break }
+        if !(b[i] == 91u8 && b[i + 1] == 91u8) {
+            i = i + 1
+            continue
+        }
+        let rest = slice_str(line.clone(), i + 2, line.len())
+        let close_rel = (rest.find("]]") catch { _ => rest.len() + 1 })
+        if close_rel > rest.len() { break }
+        let inner = slice_str(line.clone(), i + 2, i + 2 + close_rel)
+        let target = inner.clone()
+        let pipe = (target.find("|") catch { _ => target.len() })
+        if pipe < target.len() { target = slice_str(target.clone(), 0, pipe) }
+        let hash = (target.find("#") catch { _ => target.len() })
+        if hash < target.len() { target = slice_str(target.clone(), 0, hash) }
+        let t = std.text.lower(target.trim().clone())
+        if !t.is_empty() && !stems.contains(t.clone()) {
+            push_issue(mut out, "ZKN01", ln, col_of(line.clone(), i), (close_rel + 4).to_i64(), "Wikilink target not found: [[$t]]", [])
+        }
+        i = i + 2 + close_rel + 2
+    }
+}
+
+pub fn note_stems(root: str) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    if root.trim().is_empty() { return out }
+    let (walked, _) = walk_files(root.clone(), 5000)
+    for wf in walked {
+        let lower = std.text.lower(wf.name.clone())
+        for ext in [".md", ".markdown", ".mdown", ".mkdn", ".mdwn", ".mdtxt", ".mdtext", ".txt"] {
+            if lower.ends_with(ext) {
+                out.insert(slice_str(lower.clone(), 0, lower.len() - ext.len()))
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn strip_typst_comment(line: str, mut in_block: i64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b: [u8] = line.clone()
+    let in_str: bool = false
+    let i: u64 = 0
+    loop {
+        if i >= b.len { break }
+        let c: u8 = b[i]
+        if in_str {
+            out.push_byte(c)
+            if c == 92u8 && i + 1 < b.len {
+                out.push_byte(b[i + 1])
+                i = i + 2
+                continue
+            }
+            if c == 34u8 { in_str = false }
+            i = i + 1
+            continue
+        }
+        if in_block > 0 {
+            if c == 42u8 && i + 1 < b.len && b[i + 1] == 47u8 {
+                in_block = in_block - 1
+                i = i + 2
+                continue
+            }
+            if c == 47u8 && i + 1 < b.len && b[i + 1] == 42u8 {
+                in_block = in_block + 1
+                i = i + 2
+                continue
+            }
+            i = i + 1
+            continue
+        }
+        if c == 34u8 {
+            in_str = true
+            out.push_byte(c)
+            i = i + 1
+            continue
+        }
+        if c == 47u8 && i + 1 < b.len && b[i + 1] == 47u8 { break }
+        if c == 47u8 && i + 1 < b.len && b[i + 1] == 42u8 {
+            in_block = in_block + 1
+            i = i + 2
+            continue
+        }
+        out.push_byte(c)
+        i = i + 1
+    }
+    out.to_str() catch { _ => line.clone() }
+}
+
+pub fn lint_typst(text: str) -> Vec<WritingIssue> {
+    let out: Vec<WritingIssue> = []
+    let lines = lint_lines(text.clone())
+    let prev_blank: bool = false
+    let in_block: i64 = 0
+    let idx: u64 = 0
+    for line0 in lines.clone() {
+        let ln = (idx + 1).to_i64()
+        let trimmed = strip_cr(line0.clone())
+        let code = strip_typst_comment(trimmed.clone(), mut in_block)
+        let rest_ws: u64 = trailing_ws(trimmed.clone())
+        if rest_ws > 0 && rest_ws != 2 {
+            push_issue(mut out, "TYP001", ln, col_of(trimmed.clone(), trimmed.len() - rest_ws), rest_ws.to_i64(), "Trailing whitespace", [])
+        }
+        let blank: bool = code.trim().is_empty()
+        if blank && prev_blank {
+            push_issue(mut out, "TYP002", ln, 1, 1, "Multiple consecutive blank lines", [])
+            prev_blank = true
+            idx = idx + 1
+            continue
+        }
+        prev_blank = blank
+        if blank {
+            idx = idx + 1
+            continue
+        }
+        let up = std.text.upper(trimmed.clone())
+        let todo_at = (up.find("TODO") catch { _ => up.len() + 1 })
+        let fixme_at = (up.find("FIXME") catch { _ => up.len() + 1 })
+        if todo_at <= up.len() {
+            push_issue(mut out, "TYP003", ln, col_of(trimmed.clone(), todo_at), 4, "TODO marker", [])
+        } else if fixme_at <= up.len() {
+            push_issue(mut out, "TYP003", ln, col_of(trimmed.clone(), fixme_at), 5, "FIXME marker", [])
+        }
+        idx = idx + 1
+    }
+    out
+}
+
+pub fn h_proof_status(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, http.Client } {
+    let hun: bool = match lookup_bin("hunspell") {
+        .Some(_) => true,
+        .None => false,
+    }
+    let asp: bool = match lookup_bin("aspell") {
+        .Some(_) => true,
+        .None => false,
+    }
+    json_resp(ProofStatus { hunspell: hun, aspell: asp, languageTool: lt_alive() })
+}
+
+pub fn h_spell(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, std.sys.Process } {
+    json_resp(SpellIssuesBody { issues: spell_check(body_str(req, "text"), body_str(req, "lang")) })
+}
+
+pub fn h_languagetool(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { http.Client } {
+    let text = body_str(req, "text")
+    let clipped: str = if text.len() > 64 * 1024 { slice_str(text.clone(), 0, 64 * 1024) } else { text.clone() }
+    json_resp(IssuesBody { issues: lt_check(clipped, body_str(req, "lang")) })
+}
+
+pub fn h_readability(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response {
+    let text = body_str(req, "text")
+    let clipped: str = if text.len() > 512 * 1024 { slice_str(text.clone(), 0, 512 * 1024) } else { text.clone() }
+    json_resp(readability_scores(clipped))
+}
+
+pub fn h_lint_markdown(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let root_raw = body_str(req, "root")
+    let root = ""
+    if !root_raw.trim().is_empty() {
+        match authorized_cp(state, root_raw.clone()) {
+            .Ok(c) => root = c,
+            .Err(_) => {}
+        }
+    }
+    json_resp(IssuesBody { issues: lint_markdown(root.clone(), body_str(req, "text")) })
+}
+
+pub fn h_lint_typst(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response {
+    json_resp(IssuesBody { issues: lint_typst(body_str(req, "text")) })
+}

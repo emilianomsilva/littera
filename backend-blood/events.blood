@@ -1,0 +1,152 @@
+namespace littera
+
+pub enum WatchCmd {
+    Watch { path: str, window: str },
+    Unwatch { path: str, window: str },
+}
+
+layer Littera.Exchange(move token: str): http.Exchange needs { http.App, http.SseHub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add_stream(.Get, "/v1/events", 9000)?
+        b.add(.Options, "/v1/events", 9001)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == 9001 || req.method() == .Options {
+            return .Reply(cors_wrap(req, http.Response.no_content()))
+        }
+        if meta.route_id == 9000 {
+            if !authorized_req(req, token.clone()) {
+                return .Reply(cors_wrap(req, err_json(ApiError { code: "unauthorized", message: "bad token", status: 401 })))
+            }
+            let win = window_of(req)
+            http.SseHub.subscribe(meta.conn_id, "events:$win")
+            let head = cors_wrap_head(req, http.ResponseHead.sse())
+            return .Sse { head, config: http.SseConfig { heartbeat_ms: 15000 } }
+        }
+        let resp = http.App.handle(mut req)
+        .Reply(resp)
+    }
+}
+
+pub fn cors_wrap_head(req: http.Request, move head: http.ResponseHead) -> http.ResponseHead {
+    match req.header("Origin") {
+        .Some(origin) => {
+            if origin.contains("127.0.0.1") || origin.contains("localhost") || origin.contains("[::1]") {
+                let h = head
+                try {
+                    h.headers.set("Access-Control-Allow-Origin", origin.clone())?
+                    h.headers.set("Vary", "Origin")?
+                    h.headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Window")?
+                    h.headers.set("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS")?
+                } catch { _ => () }
+                return h
+            }
+            head
+        }
+        .None => head,
+    }
+}
+
+pub fn publish_disk_change(path: str, windows: Vec<str>) needs { http.SseHub } {
+    let frame = http.SseFrame { event: "disk-change", data: std.json.encode(path.clone()) }
+    for win in windows.clone() {
+        http.SseHub.publish("events:$win", frame.clone())
+    }
+}
+
+pub fn watch_actor(move state: std.sync.Shared<std.sync.Mutex<Backend>>, ch: std.sync.Channel<WatchCmd>) needs { http.SseHub, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+    let cfg = watch.Config { ignore: [".git", "node_modules", "target", "dist"], coalesce_ms: 50, gitignore: false }
+    let w = watch.Watch.open(move cfg) catch { _ => {
+        std.sync.Shared.release_mutex(move state)
+        return
+    } }
+    defer watch.Watch.close(move w)
+    let roots: Vec<(str, str)> = []
+    let attached: Vec<str> = []
+    let batch: Vec<watch.Event> = []
+    let overflow: Vec<watch.Overflow> = []
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        // Drain pending watch/unwatch commands so the channel never backs up.
+        loop {
+            match ch.try_recv() {
+                .Ok(_) => {}
+                .Err(.Empty) => break,
+                .Err(.Closed) => break,
+            }
+        }
+        // Reconcile watched roots directly from authoritative Backend state so
+        // fs_rename, workspace_close, window_close and any dropped try_send stay in sync.
+        let roots = std.sync.Shared.with_mutex(state, { b => b.watchRoots.clone() })
+        for (path, _w2) in roots.clone() {
+            let is_attached: bool = {
+                let hit: bool = false
+                for r in attached.clone() {
+                    if r == path { hit = true }
+                }
+                hit
+            }
+            if !is_attached {
+                match w.attach(path.clone()) {
+                    .Some(_id) => attached.push(path.clone()),
+                    .None => {}
+                }
+            }
+        }
+        let wait_ms: u64 = 50
+        let next_count: Option<u64> = try { .Some(w.next_batch(mut batch, wait_ms)?) } catch { _ => .None }
+        match next_count {
+            .None => {
+                std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+                batch.clear()
+                continue
+            }
+            .Some(_) => {}
+        }
+        let over = w.take_overflow(mut overflow)
+        if over > 0 {
+            let _rescanned = w.rescan()
+            std.sync.Shared.with_mutex(state, { mut b =>
+                b.scanCache = Map.new()
+                b.tagsCache = Map.new()
+                b.graphCache = Map.new()
+                b.bibCache = Map.new()
+            })
+        }
+        if !batch.is_empty() {
+            let now = std.sys.Clock.now()
+            let writes = std.sync.Shared.with_mutex(state, { b => b.selfWrites.clone() })
+            let published: Set<str> = Set.new()
+            let any_visible: bool = false
+            for ev in batch.clone() {
+                if !is_search_note(ev.path.clone()) { continue }
+                if is_self_write_in(writes.clone(), ev.path.clone(), now) { continue }
+                let wins: Vec<str> = []
+                for (root, win) in roots.clone() {
+                    if root == ev.path || is_within_base(root.clone(), ev.path.clone()) {
+                        if !wins.contains(win.clone()) { wins.push(win.clone()) }
+                    }
+                }
+                for win in wins {
+                    let key = "${win}|${ev.path}"
+                    if published.contains(key.clone()) { continue }
+                    published.insert(key)
+                    publish_disk_change(ev.path.clone(), [win.clone()])
+                    any_visible = true
+                }
+            }
+            if any_visible {
+                std.sync.Shared.with_mutex(state, { mut b =>
+                    b.scanCache = Map.new()
+                    b.tagsCache = Map.new()
+                    b.graphCache = Map.new()
+                    b.bibCache = Map.new()
+                })
+            }
+        }
+        batch.clear()
+    }
+    std.sync.Shared.release_mutex(move state)
+}

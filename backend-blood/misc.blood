@@ -1,0 +1,214 @@
+namespace littera
+
+// Misc handlers: open-files, mermaid fix, transfers, quit.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+pub fn h_markdown_render(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response {
+    match render_markdown(body_str(req, "content")) {
+        .Ok(html) => json_resp(HtmlBody { html }),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+pub fn h_open_files(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    os_open_files(state, body_str_array(req, "paths"))
+    ok_json()
+}
+
+pub fn h_pending_files(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response {
+    let out = std.sync.Shared.with_mutex(state, { mut b =>
+        let drained = b.pendingFiles.clone()
+        b.pendingFiles = []
+        drained
+    })
+    json_resp(out)
+}
+
+pub fn os_open_files(state: std.sync.Shared<std.sync.Mutex<Backend>>, paths: Vec<str>) needs { std.sys.Fs } {
+    let clean: Vec<str> = []
+    for p in paths.clone() {
+        let r = std.sync.Shared.with_mutex(state, { mut b => authorize_file(mut b, p.clone()) })
+        match r {
+            .Ok(cp) => clean.push(cp),
+            .Err(_) => {}
+        }
+    }
+    if clean.is_empty() { return }
+    std.sync.Shared.with_mutex(state, { mut b =>
+        for p in clean.clone() {
+            b.pendingFiles.push(p.clone())
+            b.events.push(WatchEvent { kind: "open-files", path: "open-files:$p", ptyId: 0, generation: 0 })
+        }
+    })
+}
+
+pub fn h_mermaid_fix(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response {
+    let code = body_str(req, "code")
+    json_resp(mermaid_fix(code))
+}
+
+pub fn mermaid_fix(code: str) -> MermaidFixBody {
+    let trimmed = code.trim().clone()
+    let fixed = trimmed
+    let known: bool = fixed.starts_with("flowchart") || fixed.starts_with("graph")
+        || fixed.starts_with("sequenceDiagram") || fixed.starts_with("classDiagram")
+        || fixed.starts_with("stateDiagram") || fixed.starts_with("erDiagram")
+        || fixed.starts_with("gantt") || fixed.starts_with("pie")
+    if !fixed.is_empty() && !known {
+        fixed = "flowchart TD\n  ${fixed.replace("\n", "\n  ")}"
+    }
+    MermaidFixBody { fixed: fixed.clone(), changed: fixed != code }
+}
+
+pub fn h_transfer_create(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let win = win_of(req)
+    let doc = body_document(req, "document")
+    let target_in = body_str(req, "target")
+    let now = now_ns()
+    let created = std.sync.Shared.with_mutex(state, { mut b =>
+        let target: str = if target_in.is_empty() { "doc-${new_id(mut b, now)}" } else { target_in.clone() }
+        let tok = new_id(mut b, now)
+        b.transfers.insert(tok.clone(), TransferRec { document: doc.id.clone(), source: win.clone(), target: target.clone(), token: tok.clone() })
+        let _i: u64 = 0
+        loop (i: u64 = 0) {
+            if i >= b.session.documents.len() { break }
+            match b.session.documents.get_cloned(i) {
+                .Some(d) => {
+                    if d.id == doc.id {
+                        let nd = Document {
+                            id: d.id.clone(), name: d.name.clone(), path: d.path.clone(), text: d.text.clone(),
+                            savedText: d.savedText.clone(), revision: d.revision, savedRevision: d.savedRevision,
+                            diskVersion: d.diskVersion.clone(), owner: target.clone(),
+                        }
+                        let keep = nd.clone()
+                        b.session.documents.replace(i, move nd) catch { _ => keep }
+                        break
+                    }
+                }
+                .None => {}
+            }
+            continue(i + 1)
+        }
+        TokenTargetBody { token: tok, target }
+    })
+    schedule_persist(state)
+    json_resp(created)
+}
+
+pub fn h_transfer_receive(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response {
+    let win = win_of(req)
+    let token = body_str(req, "token")
+    let rec = std.sync.Shared.with_mutex(state, { b => b.transfers.get_cloned(token.clone()) })
+    match rec {
+        .Some(r) => {
+            if r.target != win {
+                return err_json(ApiError.new("transfer", "Transfer expired"))
+            }
+            let found: Option<Document> = std.sync.Shared.with_mutex(state, { b =>
+                for d in b.session.documents.clone() {
+                    if d.id == r.document { return .Some(d.clone()) }
+                }
+                .None
+            })
+            match found {
+                .Some(d) => json_resp(d),
+                .None => err_json(ApiError.new("missing", "Document no longer exists")),
+            }
+        }
+        .None => err_json(ApiError.new("transfer", "Transfer expired")),
+    }
+}
+
+pub fn h_transfer_ack(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response {
+    let win = win_of(req)
+    let token = body_str(req, "token")
+    let ok = std.sync.Shared.with_mutex(state, { mut b =>
+        match b.transfers.get_cloned(token.clone()) {
+            .Some(r) => {
+                if r.target == win {
+                    b.transfers.remove(token.clone())
+                    true
+                } else {
+                    false
+                }
+            }
+            .None => false,
+        }
+    })
+    if ok { ok_json() } else { err_json(ApiError.new("transfer", "Transfer expired")) }
+}
+
+pub fn h_quit_request(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response {
+    let wins = std.sync.Shared.with_mutex(state, { mut b =>
+        let set: Set<str> = Set.new()
+        for d in b.session.documents.clone() {
+            set.insert(d.owner.clone())
+        }
+        for k in b.session.activeByWindow.keys_view() {
+            set.insert(k.clone())
+        }
+        if set.is_empty() { set.insert("main") }
+        b.quitPending = set.clone()
+        let out: Vec<str> = []
+        for w in set.items_view() {
+            out.push(w.clone())
+        }
+        out
+    })
+    json_resp(PendingBody { pending: wins })
+}
+
+pub fn h_quit_ready(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let win = win_of(req)
+    let empty = std.sync.Shared.with_mutex(state, { mut b =>
+        b.quitPending.remove(win.clone())
+        b.quitPending.is_empty()
+    })
+    if empty {
+        flush_persist(state)
+    }
+    json_resp(ReadyBody { ready: empty })
+}
+
+pub fn h_quit_cancel(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response {
+    std.sync.Shared.with_mutex(state, { mut b =>
+        b.quitPending = Set.new()
+    })
+    ok_json()
+}

@@ -1,0 +1,593 @@
+namespace littera
+
+// Wire types. Field names are camelCase so std.json encoding matches the Go
+// backend's JSON exactly, letting either binary read the other's session file.
+
+@derive(std.Json)
+pub struct Document {
+    pub id: str,
+    pub name: str,
+    pub path: Option<str>,
+    pub text: str,
+    pub savedText: str,
+    pub revision: u64,
+    pub savedRevision: u64,
+    pub diskVersion: Option<str>,
+    pub owner: str,
+}
+
+@derive(std.Json)
+pub struct PaneState {
+    @std.Json(omit_empty)
+    pub sidebarOpen: Option<bool>,
+    @std.Json(omit_empty)
+    pub sidebarCollapsed: Option<bool>,
+    @std.Json(omit_empty)
+    pub sidebarWidth: Option<i64>,
+    @std.Json(omit_empty)
+    pub sidebarTab: Option<str>,
+    @std.Json(omit_empty)
+    pub leftMode: Option<str>,
+    @std.Json(omit_empty)
+    pub fileManagerMode: Option<str>,
+    @std.Json(omit_empty)
+    pub selectedFolder: Option<str>,
+    @std.Json(omit_empty)
+    pub viewerOpen: Option<bool>,
+    @std.Json(omit_empty)
+    pub editorRatio: Option<f64>,
+    @std.Json(omit_empty)
+    pub viewerZoom: Option<i64>,
+    @std.Json(omit_empty)
+    pub darkPage: Option<bool>,
+    @std.Json(omit_empty)
+    pub readingMode: Option<bool>,
+    @std.Json(omit_empty)
+    pub inspectorOpen: Option<bool>,
+    @std.Json(omit_empty)
+    pub inspectorCollapsed: Option<bool>,
+    @std.Json(omit_empty)
+    pub inspectorWidth: Option<i64>,
+    @std.Json(omit_empty)
+    pub inspectorTab: Option<str>,
+    @std.Json(omit_empty)
+    pub drawerOpen: Option<bool>,
+    @std.Json(omit_empty)
+    pub drawerCollapsed: Option<bool>,
+    @std.Json(omit_empty)
+    pub drawerHeight: Option<i64>,
+    @std.Json(omit_empty)
+    pub drawerTab: Option<str>,
+    @std.Json(omit_empty)
+    pub ribbonCollapsed: Option<bool>,
+    @std.Json(omit_empty)
+    pub cslStyle: Option<str>,
+    @std.Json(omit_empty)
+    pub showStatusbar: Option<bool>,
+    @std.Json(omit_empty)
+    pub editorFontSize: Option<i64>,
+    @std.Json(omit_empty)
+    pub editorMaxWidth: Option<i64>,
+    @std.Json(omit_empty)
+    pub fileSort: Option<str>,
+    @std.Json(omit_empty)
+    pub typewriter: Option<bool>,
+    @std.Json(omit_empty)
+    pub focusMode: Option<bool>,
+}
+
+pub fn PaneState.empty() -> PaneState {
+    PaneState {
+        sidebarOpen: .None, sidebarCollapsed: .None, sidebarWidth: .None, sidebarTab: .None,
+        leftMode: .None, fileManagerMode: .None, selectedFolder: .None, viewerOpen: .None,
+        editorRatio: .None, viewerZoom: .None, darkPage: .None, readingMode: .None,
+        inspectorOpen: .None, inspectorCollapsed: .None, inspectorWidth: .None, inspectorTab: .None,
+        drawerOpen: .None, drawerCollapsed: .None, drawerHeight: .None, drawerTab: .None,
+        ribbonCollapsed: .None, cslStyle: .None, showStatusbar: .None, editorFontSize: .None,
+        editorMaxWidth: .None, fileSort: .None, typewriter: .None, focusMode: .None,
+    }
+}
+
+@derive(std.Json)
+pub struct Session {
+    pub version: u64,
+    pub documents: Vec<Document>,
+    pub activeByWindow: Map<str, str>,
+    pub workspaceByWindow: Map<str, str>,
+    pub workspacesByWindow: Map<str, Vec<str>> = Map.new(),
+    pub themeId: str = "",
+    pub language: str = "",
+    pub openTabs: Map<str, Vec<str>> = Map.new(),
+    pub paneState: Map<str, PaneState> = Map.new(),
+    pub writingGoal: i64 = 0,
+    pub fileTargets: Map<str, i64> = Map.new(),
+}
+
+pub fn Session.empty() -> Session {
+    Session {
+        version: 1,
+        documents: [],
+        activeByWindow: Map.new(),
+        workspaceByWindow: Map.new(),
+        workspacesByWindow: Map.new(),
+        themeId: "",
+        language: "",
+        openTabs: Map.new(),
+        paneState: Map.new(),
+        writingGoal: 0,
+        fileTargets: Map.new(),
+    }
+}
+
+@derive(std.Json)
+pub struct BootstrapState {
+    pub documents: Vec<Document>,
+    pub activeId: Option<str>,
+    pub workspace: Option<str>,
+    pub workspaces: Vec<str>,
+    pub themeId: str,
+    pub language: str,
+    pub openTabs: Vec<str>,
+    pub paneState: Option<PaneState>,
+    pub writingGoal: i64,
+    pub recoveryError: Option<str>,
+}
+
+@derive(std.Json)
+pub struct FileEntry {
+    pub name: str,
+    pub path: str,
+    pub isDir: bool,
+    pub is_dir: bool,
+    pub extension: Option<str>,
+    pub size: u64,
+    pub modified: Option<u64>,
+}
+
+@derive(std.Json)
+pub struct WriteOutcome {
+    pub conflict: bool,
+    pub current: Option<str>,
+}
+
+@derive(std.Json)
+pub struct OkBody {
+    pub ok: bool,
+}
+
+@derive(std.Json)
+pub struct PathBody {
+    pub path: str,
+}
+
+@derive(std.Json)
+pub struct DialogPathBody {
+    pub path: Option<str>,
+}
+
+@derive(std.Json)
+pub struct ContentBody {
+    pub content: str,
+}
+
+@derive(std.Json)
+pub struct ExistsBody {
+    pub exists: bool,
+}
+
+@derive(std.Json)
+pub struct IdBody {
+    pub id: u64,
+}
+
+@derive(std.Json)
+pub struct ToolStatus {
+    pub available: bool,
+    pub version: Option<str>,
+}
+
+@derive(std.Json)
+pub struct Diagnostic {
+    pub line: i64,
+    pub column: i64,
+    pub message: str,
+    pub severity: str,
+}
+
+@derive(std.Json)
+pub struct TypstSvgResult {
+    pub svg: str,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+// Error value mirroring backend-go apperr: {code, message} with HTTP status.
+pub struct ApiError {
+    pub code: str,
+    pub message: str,
+    pub status: u16,
+}
+
+pub fn ApiError.new(code: str, message: str) -> ApiError {
+    ApiError { code: code.clone(), message: message.clone(), status: status_for(code) }
+}
+
+pub fn ApiError.io(message: str) -> ApiError {
+    ApiError { code: "io", message: message.clone(), status: 400 }
+}
+
+fn status_for(code: str) -> u16 {
+    match code {
+        "unauthorized" => 403,
+        "missing" => 404,
+        "needs_path" => 404,
+        "conflict" => 409,
+        "already_open" => 409,
+        "exists" => 409,
+        "busy" => 409,
+        "owner" => 423,
+        "transferring" => 423,
+        "use_pty" => 501,
+        _ => 400,
+    }
+}
+
+pub fn err_json(e: ApiError) -> http.Response {
+    http.Response.error_json(e.status, e.code.clone(), e.message.clone())
+}
+
+pub fn err_result<T>(e: ApiError) -> Result<T, ApiError> {
+    .Err(e.clone())
+}
+
+pub fn io_err(e: std.sys.IoError) -> ApiError {
+    let msg = e.path.clone()
+    if msg.is_empty() { msg.push("${e.kind}") }
+    ApiError.io(msg)
+}
+
+@derive(std.Json)
+pub struct StatusBody {
+    pub status: str,
+}
+
+@derive(std.Json)
+pub struct VersionBody {
+    pub version: str,
+}
+
+@derive(std.Json)
+pub struct SearchMatch {
+    pub path: str,
+    pub name: str,
+    pub lineNumber: i64,
+    pub lineText: str,
+    pub charStart: i64,
+    pub charLen: i64,
+}
+
+@derive(std.Json)
+pub struct SearchResponse {
+    pub matches: Vec<SearchMatch>,
+    pub filesSearched: i64,
+    pub truncated: bool,
+    pub elapsedMs: i64,
+}
+
+@derive(std.Json)
+pub struct FileListEntry {
+    pub name: str,
+    pub path: str,
+}
+
+@derive(std.Json)
+pub struct FileListResponse {
+    pub files: Vec<FileListEntry>,
+    pub truncated: bool,
+}
+
+@derive(std.Json)
+pub struct TagCount {
+    pub tag: str,
+    pub count: i64,
+}
+
+@derive(std.Json)
+pub struct GraphNode {
+    pub path: str,
+    pub name: str,
+    pub title: str,
+    pub tags: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct GraphLink {
+    pub source: str,
+    pub target: str,
+}
+
+@derive(std.Json)
+pub struct GraphResponse {
+    pub nodes: Vec<GraphNode>,
+    pub links: Vec<GraphLink>,
+    pub filesScanned: i64,
+    pub truncated: bool,
+}
+
+@derive(std.Json)
+pub struct RenameTagResult {
+    pub filesUpdated: i64,
+    pub occurrences: i64,
+    pub skipped: Vec<str>,
+    pub truncated: bool,
+}
+
+@derive(std.Json)
+pub struct WikilinkFilePreview {
+    pub path: str,
+    pub name: str,
+    pub links: i64,
+}
+
+@derive(std.Json)
+pub struct WikilinkPreview {
+    pub files: Vec<WikilinkFilePreview>,
+    pub totalLinks: i64,
+    pub truncated: bool,
+}
+
+@derive(std.Json)
+pub struct WikilinkApplyResult {
+    pub filesUpdated: i64,
+    pub linksUpdated: i64,
+    pub truncated: bool,
+}
+
+@derive(std.Json)
+pub struct ReplaceResult {
+    pub filesUpdated: i64,
+    pub totalReplacements: i64,
+    pub skipped: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct PerfEntry {
+    pub route: u32,
+    pub ms: u64,
+}
+
+@derive(std.Json)
+pub struct WordsBody {
+    pub words: i64,
+}
+
+@derive(std.Json)
+pub struct FilesBody {
+    pub files: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct KeysBody {
+    pub keys: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct FormattedCitation {
+    pub key: str,
+    pub type: str,
+    pub formatted: str,
+    pub missing: bool,
+}
+
+@derive(std.Json)
+pub struct CitationsResult {
+    pub citations: Vec<FormattedCitation>,
+    pub bibliographies: Vec<str>,
+    pub truncated: bool,
+}
+
+@derive(std.Json)
+pub struct ProjectDescriptor {
+    pub title: str,
+    pub main: Option<str>,
+    pub order: Option<Vec<str>>,
+    pub csl: Option<str>,
+    pub template: Option<str>,
+    pub pdfEngine: Option<str>,
+    pub bibliography: Option<Vec<str>>,
+}
+
+@derive(std.Json)
+pub struct ProjectReadBody {
+    pub project: Option<ProjectDescriptor>,
+}
+
+@derive(std.Json)
+pub struct CombineResult {
+    pub markdown: str,
+    pub title: str,
+    pub chapters: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct ProjectLocateBody {
+    pub root: str,
+    pub descriptor: Option<ProjectDescriptor>,
+}
+
+@derive(std.Json)
+pub struct ProofStatus {
+    pub hunspell: bool,
+    pub aspell: bool,
+    pub languageTool: bool,
+}
+
+@derive(std.Json)
+pub struct SpellIssue {
+    pub word: str,
+    pub suggestions: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct WritingIssue {
+    pub line: i64,
+    pub column: i64,
+    pub length: i64,
+    pub message: str,
+    pub suggestions: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct IssuesBody {
+    pub issues: Vec<WritingIssue>,
+}
+
+@derive(std.Json)
+pub struct SpellIssuesBody {
+    pub issues: Vec<SpellIssue>,
+}
+
+@derive(std.Json)
+pub struct Readability {
+    pub words: i64,
+    pub sentences: i64,
+    pub flesch: f64,
+    pub grade: f64,
+}
+
+@derive(std.Json)
+pub struct HtmlBody {
+    pub html: str,
+}
+
+@derive(std.Json)
+pub struct TypstCompletionItem {
+    pub label: str,
+    pub kind: i64,
+    pub detail: str,
+    pub documentation: str,
+    pub insertText: str,
+    pub sortText: str,
+}
+
+@derive(std.Json)
+pub struct LspPosition {
+    pub line: i64,
+    pub character: i64,
+}
+
+@derive(std.Json)
+pub struct LspRange {
+    pub start: LspPosition,
+    pub end: LspPosition,
+}
+
+@derive(std.Json)
+pub struct TypstLocation {
+    pub uri: str,
+    pub range: LspRange,
+}
+
+@derive(std.Json)
+pub struct ToolchainStatusBody {
+    pub name: str,
+    pub installed: bool,
+    pub version: Option<str>,
+    pub path: Option<str>,
+    pub source: str,
+}
+
+@derive(std.Json)
+pub struct TokenTargetBody {
+    pub token: str,
+    pub target: str,
+}
+
+@derive(std.Json)
+pub struct MermaidFixBody {
+    pub fixed: str,
+    pub changed: bool,
+}
+
+@derive(std.Json)
+pub struct ImportBody {
+    pub markdown: str,
+    pub imagesInlined: i64,
+}
+
+@derive(std.Json)
+pub struct ImageReadBody {
+    pub dataUrl: str,
+}
+
+@derive(std.Json)
+pub struct IdListBody {
+    pub locations: Vec<TypstLocation>,
+}
+
+@derive(std.Json)
+pub struct ItemsBody {
+    pub items: Vec<TypstCompletionItem>,
+}
+
+@derive(std.Json)
+pub struct ContentsBody {
+    pub contents: str,
+}
+
+@derive(std.Json)
+pub struct TextBody {
+    pub text: str,
+}
+
+@derive(std.Json)
+pub struct PathsBody {
+    pub paths: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct ConvertOptions {
+    pub pdfEngine: Option<str>,
+    pub template: Option<str>,
+    pub csl: Option<str>,
+    pub bibliography: Option<Vec<str>>,
+    pub defaults: Option<str>,
+}
+
+@derive(std.Json)
+pub struct PtyCell {
+    pub ch: str,
+    pub fg: Option<str>,
+    pub bg: Option<str>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub inverse: bool,
+    pub dim: bool,
+}
+
+@derive(std.Json)
+pub struct PtySnapshot {
+    pub generation: u64,
+    pub changed: bool,
+    pub cols: i64,
+    pub rows: i64,
+    pub cells: Vec<PtyCell>,
+    pub changedRows: Vec<i64>,
+    pub cursorRow: i64,
+    pub cursorCol: i64,
+    pub cursorVisible: bool,
+    pub exited: Option<i64>,
+    pub title: str,
+    pub displayOffset: i64,
+    pub scrollbackLen: i64,
+}
+
+@derive(std.Json)
+pub struct PendingBody {
+    pub pending: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct ReadyBody {
+    pub ready: bool,
+}

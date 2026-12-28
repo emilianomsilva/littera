@@ -1,0 +1,170 @@
+namespace littera
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Signals } {
+    let args = std.os.args()
+    let port: u16 = 0
+    let token_file = ""
+    let data_dir = ""
+    let session_path = ""
+    let _i: u64 = 0
+    let open_files: Vec<str> = []
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        match args.get_cloned(i) {
+            .Some(arg) => {
+                if arg == "--port" {
+                    port = parse_port(next_arg(args.clone(), i + 1))
+                } else if arg == "--token-file" {
+                    token_file = next_arg(args.clone(), i + 1)
+                } else if arg == "--data-dir" {
+                    data_dir = next_arg(args.clone(), i + 1)
+                } else if arg == "--session" {
+                    session_path = next_arg(args.clone(), i + 1)
+                } else if !arg.starts_with("--") {
+                    let stripped = strip_file_url(arg.clone())
+                    if is_openable_path(stripped.clone()) {
+                        open_files.push(stripped.clone())
+                    }
+                }
+            }
+            .None => {}
+        }
+        continue(i + 1)
+    }
+    if session_path.is_empty() {
+        if data_dir.is_empty() {
+            let home = std.sys.Env.var("HOME") ?? ""
+            data_dir = if home.is_empty() { "." } else { "$home/.local/share/com.littera.ide" }
+        }
+        session_path = std.path.join(data_dir.clone(), "session-v1.json")
+    }
+    let mut_token: str = std.sys.Env.var("LITTERA_BLOOD_TOKEN") ?? ""
+    let token = mut_token.clone()
+    if token.is_empty() { token = std.sys.Env.var("LITTERA_GO_TOKEN") ?? "" }
+    if token.is_empty() {
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0..32 {
+            let b = std.rand.below(256u64) catch { _ => 0 }
+            bytes.push_byte(b.to_u8())
+        }
+        token = hex_of(bytes.view_of())
+    }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { _ => return 1 }
+    defer { std.sys.Signals.close(move signals) catch { _ => () } }
+    let state: std.sync.Shared<std.sync.Mutex<Backend>> = new_backend_shared(session_path.clone(), open_files)
+    let session_path2 = session_path.clone()
+    let token2 = token.clone()
+    let token3 = token.clone()
+    let token4 = token.clone()
+    let ptys: std.sync.Shared<std.sync.Mutex<Vec<PtySession>>> = std.sync.Shared.new_mutex(Vec.new())
+    let lsp_sessions: std.sync.Shared<std.sync.Mutex<Vec<LspSessionEntry>>> = std.sync.Shared.new_mutex(Vec.new())
+    let watch_ch: std.sync.Channel<WatchCmd> = std.sync.Channel.new(64)
+    let watch_sink: std.sync.Sink<WatchCmd> = watch_ch.sink()
+    let watch_sink2: std.sync.Sink<WatchCmd> = watch_sink.share()
+    let sse_key = std.crypto.SipKey.random() catch { _ => std.crypto.SipKey.from_bytes([0u8; 16]) }
+    let env_path = std.sys.Env.var("PATH") ?? ""
+    let env_home = std.sys.Env.var("HOME") ?? ""
+    let env_tmpdir = std.sys.Env.var("TMPDIR") ?? ""
+    let env_shell = std.sys.Env.var("SHELL") ?? ""
+    let env_term = std.sys.Env.var("TERM") ?? ""
+    let env_tinymist_bin = std.sys.Env.var("LITTERA_TINYMIST_BIN") ?? ""
+    let env_tinymist_args = std.sys.Env.var("LITTERA_TINYMIST_ARGS") ?? ""
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, LocalEnv.Fixed(env_path, env_home, env_tmpdir, env_shell, env_term, env_tinymist_bin, env_tinymist_args), http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), pty.PtySys, std.os.Libc, http.SseHub.MemoryWithKey(sse_key, http.SseHubConfig {}), http.PipeLane.None, http.Ticker.None, Littera.App(state, lsp_sessions, token, ptys, watch_sink), Littera.Worker(state, lsp_sessions, token4), Littera.Exchange(token3) } {
+            let code = serve_http(port, token2, token_file, session_path2, move watch_ch, move watch_sink2, state, ptys, signals) catch {
+                std.sys.IoError { path, kind: _ } => { std.sys.Stdio.eprintln("littera-blood: io error at $path"); 1 },
+                http.RouteConflict.Duplicate { path, first, second, method: _ } => { std.sys.Stdio.eprintln("littera-blood: route conflict dup $path $first $second"); 1 },
+                http.RouteConflict.InvalidPattern { path, reason, index: _ } => { std.sys.Stdio.eprintln("littera-blood: route conflict invalid $path $reason"); 1 },
+                http.RouteConflict.DuplicateRouteId { id } => { std.sys.Stdio.eprintln("littera-blood: route conflict dupid $id"); 1 },
+                http.RouteConflict.AmbiguousParam { first_path, second_path, first: _, second: _ } => { std.sys.Stdio.eprintln("littera-blood: route conflict ambparam $first_path $second_path"); 1 },
+                http.RouteConflict.AmbiguousAffix { first_path, second_path, first: _, second: _ } => { std.sys.Stdio.eprintln("littera-blood: route conflict ambaffix $first_path $second_path"); 1 },
+                http.RouteConflict.BacktrackLimitExceeded { worst_visits, limit } => { std.sys.Stdio.eprintln("littera-blood: route conflict backtrack $worst_visits $limit"); 1 },
+                std.os.Errno { .. } => { std.sys.Stdio.eprintln("littera-blood: startup failed (errno)"); 1 },
+            }
+            std.sync.Sink.release(move watch_sink)
+            std.sync.Shared.release_mutex_with(move lsp_sessions) { move list =>
+                for entry in move list {
+                    std.sync.Shared.release_mutex_with(move entry.handle) { move sessions =>
+                        for s in move sessions {
+                            s.client.child.abort()
+                        }
+                    }
+                }
+            }
+            std.sync.Shared.release_mutex_with(move state) { move _b => () }
+        std.sync.Shared.release_mutex_with(move ptys) { move sessions =>
+                for s in move sessions {
+                    let _st = s.pty.kill_and_close()
+                }
+            }
+            code
+        }
+}
+
+fn serve_http(port: u16, token: str, token_file: str, session_path: str, move watch_rx: std.sync.Channel<WatchCmd>, move watch_sink: std.sync.Sink<WatchCmd>, state: std.sync.Shared<std.sync.Mutex<Backend>>, ptys: std.sync.Shared<std.sync.Mutex<Vec<PtySession>>>, signals: std.sys.SignalWatcher) -> u8 needs { http.Exchange, http.SseHub, std.sys.Signals, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.WorkerHandler, http.PipeLane, http.Ticker, pty.PtySys, std.os.Libc } fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
+    defer std.sync.Channel.release(move watch_rx)
+    defer std.sync.Sink.release(move watch_sink)
+    let scope_code = scope {
+        let actor_task = fork { watch_actor(state.share(), watch_rx) }
+        defer std.tasks.Task.cancel(move actor_task)
+        let persist_task = fork { persist_actor(state.share()) }
+        defer std.tasks.Task.cancel(move persist_task)
+        let pty_task = fork { pty_reader_actor(state.share(), ptys.share()) }
+        defer std.tasks.Task.cancel(move pty_task)
+        let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 16 }, workers: 6, max_response_bytes: 64 * 1024 * 1024 }) catch { _ => return 1 }
+        defer pool.release()
+        let pool_task = fork { pool.run() }
+        defer { std.tasks.Task.join_ok<()>(move pool_task) }
+        defer pool.close()
+        provide { http.WorkerLane.FromPool(pool) } {
+            serve_exchange_body(port, token.clone(), token_file.clone(), session_path.clone(), signals)?
+        }
+        flush_persist(state)
+        std.sync.Sink.close(watch_sink)
+        0
+    }
+    scope_code
+}
+
+fn write_serve_banner(token: str, token_file: str, session_path: str, actual_port: u16) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("LITTERA_GO_PORT=$actual_port\n")?
+    std.sys.Stdio.write_out("LITTERA_GO_TOKEN=$token\n")?
+    std.sys.Stdio.write_out("LITTERA_GO_SESSION=$session_path\n")?
+    if !token_file.is_empty() {
+        std.sys.Fs.write(token_file.clone(), std.bytes.of_str("$token\n$actual_port\n"))?
+    }
+    std.sys.Stdio.eprintln("littera-blood listening on 127.0.0.1:$actual_port session=$session_path")
+}
+
+fn serve_exchange_body(port: u16, token: str, token_file: str, session_path: str, signals: std.sys.SignalWatcher) -> () needs { http.Exchange, http.SseHub, std.sys.Signals, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.sys.Clock, http.WorkerLane, http.PipeLane, http.Ticker } fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
+    let parent = parent_of(session_path.clone())
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { port: port })?
+    defer http.ServerHandle.release(move handle)
+    let actual_port = server.port()
+    let banner_err: Option<std.sys.IoError> = try {
+        write_serve_banner(token.clone(), token_file.clone(), session_path.clone(), actual_port)?
+        .None
+    } catch { e => .Some(e) }
+    match banner_err {
+        .Some(e) => {
+            http.BoundServer.close(move server)
+            fail e
+        }
+        .None => {}
+    }
+    server.run_on_signals(signals)?
+}
+
+fn next_arg(args: Vec<str>, idx: u64) -> str {
+    match args.get_cloned(idx) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+fn parse_port(v: str) -> u16 {
+    let n = std.num.parse_u64(v) catch { _ => 0 }
+    if n > 65535 { 0 } else { n.to_u16() }
+}

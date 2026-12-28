@@ -1,0 +1,453 @@
+namespace littera
+
+pub fn pick_folder_command(title: str, default_dir: str) -> Option<(str, Vec<str>)> needs { std.sys.Fs, LocalEnv } {
+    match lookup_bin("zenity") {
+        .Some(bin) => {
+            let args: Vec<str> = ["--file-selection", "--directory", "--title=$title"]
+            if !default_dir.is_empty() { args.push("--filename=$default_dir/") }
+            return .Some((bin, args))
+        }
+        .None => {}
+    }
+    match lookup_bin("qarma") {
+        .Some(bin) => {
+            let args: Vec<str> = ["--file-selection", "--directory", "--title=$title"]
+            if !default_dir.is_empty() { args.push("--filename=$default_dir/") }
+            return .Some((bin, args))
+        }
+        .None => {}
+    }
+    match lookup_bin("yad") {
+        .Some(bin) => {
+            let args: Vec<str> = ["--file-selection", "--directory", "--title=$title"]
+            if !default_dir.is_empty() { args.push("--filename=$default_dir/") }
+            return .Some((bin, args))
+        }
+        .None => {}
+    }
+    match lookup_bin("kdialog") {
+        .Some(bin) => {
+            let start = if default_dir.is_empty() { home_dir() } else { default_dir.clone() }
+            let args: Vec<str> = ["--getexistingdirectory", start, "--title", title.clone()]
+            return .Some((bin, args))
+        }
+        .None => {}
+    }
+    .None
+}
+
+pub fn h_dialog_folder(req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, LocalEnv } {
+    let raw_title = body_str(req, "title")
+    let title = if raw_title.is_empty() { "Open Workspace Folder" } else { raw_title }
+    let default_dir = body_str(req, "defaultDir")
+    match pick_folder_command(title.clone(), default_dir.clone()) {
+        .Some((bin, args)) => {
+            let out = run_capture(make_cmd(bin.clone(), args.clone(), "", 3_600_000_000_000))
+            if out.code != 0 {
+                return json_resp(DialogPathBody { path: .None })
+            }
+            let picked = out.stdout.trim().clone()
+            if picked.is_empty() {
+                return json_resp(DialogPathBody { path: .None })
+            }
+            json_resp(DialogPathBody { path: .Some(picked) })
+        }
+        .None => err_json(ApiError.new("native_dialog", "no native folder dialog available")),
+    }
+}
+
+pub fn h_perf(state: std.sync.Shared<std.sync.Mutex<Backend>>) -> http.Response {
+    let log = std.sync.Shared.with_mutex(state, { b => b.perfLog.clone() })
+    json_resp(log)
+}
+
+pub fn record_perf(state: std.sync.Shared<std.sync.Mutex<Backend>>, route: u32, elapsed_ns: u64) {
+    if elapsed_ns < 2_000_000 { return }
+    std.sync.Shared.with_mutex(state, { mut b =>
+        b.perfLog.push(PerfEntry { route, ms: elapsed_ns / 1_000_000 })
+        if b.perfLog.len() > 100 {
+            let kept: Vec<PerfEntry> = []
+            let start = b.perfLog.len() - 100
+            for i in start..b.perfLog.len() {
+                match b.perfLog.get_cloned(i) {
+                    .Some(e) => kept.push(e),
+                    .None => {}
+                }
+            }
+            b.perfLog = kept
+        }
+    })
+}
+
+pub fn h_bootstrap(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response {
+    let win = window_of(req)
+    let boot = std.sync.Shared.with_mutex(state, { b => bootstrap_window(b, win.clone()) })
+    json_resp(boot)
+}
+
+pub fn h_recovery_ack(state: std.sync.Shared<std.sync.Mutex<Backend>>) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex(state, { mut b =>
+        b.recoveryError = .None
+        b.blocked = false
+        b.persistDirty = true
+    })
+    flush_persist(state)
+    ok_json()
+}
+
+pub fn h_authorize(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let path = body_str(req, "path")
+    let r = std.sync.Shared.with_mutex(state, { mut b => authorize_file(mut b, path.clone()) })
+    match r {
+        .Ok(cp) => json_resp(PathBody { path: cp }),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_workspace_open(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    result_resp(open_workspace(state, body_str(req, "path"), window_of(req)))
+}
+
+pub fn h_workspace_close(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let _r = workspace_close(state, body_str(req, "path"), window_of(req))
+    ok_json()
+}
+
+pub fn h_workspace_list(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    match authorized_cp(state, query_or_body(req, "path")) {
+        .Ok(cp) => result_resp(list_workspace_at(cp)),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_fs_read(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    match fs_read(state, query_or_body(req, "path")) {
+        .Ok(t) => json_resp(ContentBody { content: t }),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_fs_write(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    result_resp(fs_write(state, body_str(req, "path"), body_str(req, "content"), body_opt_str(req, "expected"), now_ns()))
+}
+
+pub fn h_fs_create(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    unit_resp(fs_create(state, body_str(req, "path"), body_bool(req, "isDir"), now_ns()))
+}
+
+pub fn h_fs_delete(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, LocalEnv } {
+    unit_resp(fs_delete(state, body_str(req, "path"), now_ns()))
+}
+
+pub fn h_fs_rename(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    unit_resp(fs_rename(state, body_str(req, "oldPath"), body_str(req, "newPath"), now_ns()))
+}
+
+pub fn h_fs_info(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    result_resp(fs_info(state, query_or_body(req, "path")))
+}
+
+pub fn h_fs_exists(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    json_resp(ExistsBody { exists: fs_exists(state, query_or_body(req, "path")) })
+}
+
+pub fn win_of(req: http.Request) -> str {
+    let w = body_str(req, "window")
+    if w.is_empty() { window_of(req) } else { w }
+}
+
+pub fn h_doc_open(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    match doc_open(state, body_str(req, "path"), win_of(req), now_ns()) {
+        .Ok(d) => json_resp(d),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_doc_sync(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    unit_resp(doc_sync(state, body_documents(req), win_of(req)))
+}
+
+pub fn h_doc_save(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    result_resp(doc_save(state, body_document(req, "document"), body_opt_str(req, "destination"), body_bool(req, "force"), win_of(req), now_ns()))
+}
+
+pub fn h_doc_read(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let id_raw = body_str(req, "id")
+    let id: str = if id_raw.is_empty() { query_param(req.query(), "id") } else { id_raw }
+    result_resp(doc_read(state, id, win_of(req)))
+}
+
+pub fn h_doc_accept_reload(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let id_raw = body_str(req, "id")
+    let id: str = if id_raw.is_empty() { query_param(req.query(), "id") } else { id_raw }
+    result_resp(doc_accept_reload(state, id, win_of(req)))
+}
+
+pub fn h_doc_forget(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let id_raw = body_str(req, "id")
+    let id: str = if id_raw.is_empty() { query_param(req.query(), "id") } else { id_raw }
+    unit_resp(doc_forget(state, id, win_of(req)))
+}
+
+pub fn h_doc_migrate(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    match doc_migrate(state, body_documents(req), win_of(req)) {
+        .Ok(did) => json_resp(OkBody { ok: did }),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn opt_str_array_field(req: http.Request, key: str) -> Option<Vec<str>> {
+    let c = cursor_of(req)
+    let arr = c.opt_field(key) catch { _ => return .None }
+    match arr {
+        .None => .None,
+        .Some(a) => {
+            let cur = a
+            let out: Vec<str> = []
+            loop {
+                let item = cur.next_elem() catch { _ => return .Some(out) }
+                match item {
+                    .Some(el) => out.push(el.as_str() catch { _ => "" }),
+                    .None => break,
+                }
+            }
+            .Some(out)
+        }
+    }
+}
+
+pub fn opt_pane_state(req: http.Request) -> Option<PaneState> {
+    let c = cursor_of(req)
+    let f = c.opt_field("paneState") catch { _ => return .None }
+    match f {
+        .None => .None,
+        .Some(fc) => {
+            let ps = fc.decode<PaneState>() catch { _ => return .None }
+            .Some(ps)
+        }
+    }
+}
+
+pub fn h_window_state(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let args2 = WindowStateArgs {
+        activeId: body_str(req, "activeId"),
+        workspace: body_opt_str(req, "workspace"),
+        workspaces: opt_str_array_field(req, "workspaces"),
+        window: win_of(req),
+        themeId: body_opt_str(req, "themeId"),
+        language: body_opt_str(req, "language"),
+        openTabs: opt_str_array_field(req, "openTabs"),
+        paneState: opt_pane_state(req),
+        writingGoal: opt_i64_field(req, "writingGoal"),
+    }
+    unit_resp(window_state(state, args2))
+}
+
+pub fn opt_i64_field(req: http.Request, key: str) -> Option<i64> {
+    let c = cursor_of(req)
+    let f = c.opt_field(key) catch { _ => return .None }
+    match f {
+        .None => .None,
+        .Some(fc) => {
+            let v = fc.as_i64() catch { _ => return .None }
+            .Some(v)
+        }
+    }
+}
+
+pub fn h_window_close(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    unit_resp(window_close(state, win_of(req)))
+}
+
+pub fn h_search(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let args = SearchArgs {
+        root: body_str(req, "root"),
+        query: body_str(req, "query"),
+        caseSensitive: body_bool(req, "caseSensitive"),
+        useRegex: body_bool(req, "useRegex"),
+        dirFilter: body_str(req, "dirFilter"),
+        tagFilter: body_str(req, "tagFilter"),
+        window: win_of(req),
+    }
+    result_resp(search_workspace(state, args))
+}
+
+pub fn h_search_cancel(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response {
+    search_cancel(state, win_of(req))
+    ok_json()
+}
+
+pub fn auth_root(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request, key: str) -> Result<str, ApiError> needs { std.sys.Fs } {
+    authorized_cp(state, query_or_body(req, key))
+}
+
+pub fn h_files_list(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    match auth_root(state, req, "root") {
+        .Ok(root) => {
+            let (res, _) = cached_scan(state, root)
+            json_resp(res)
+        }
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_tags_list(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.tasks.Tasks } {
+    match auth_root(state, req, "root") {
+        .Ok(root) => json_resp(cached_tags(state, root)),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_tags_rename(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    result_resp(rename_tag(state, body_str(req, "root"), body_str(req, "oldTag"), body_str(req, "newTag"), now_ns()))
+}
+
+pub fn h_graph(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.tasks.Tasks } {
+    match auth_root(state, req, "root") {
+        .Ok(root) => json_resp(cached_graph(state, root)),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_wiki_preview(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    match auth_root(state, req, "root") {
+        .Ok(root) => {
+            let old_name = base_name(body_str(req, "oldPath"))
+            let new_name = base_name(body_str(req, "newPath"))
+            if old_name.is_empty() || new_name.is_empty() || old_name == new_name {
+                return json_resp(WikilinkPreview { files: [], totalLinks: 0, truncated: false })
+            }
+            let (updates, trunc) = collect_wikilink_updates(root.clone(), old_name.clone(), new_name.clone(), Set.new())
+            let files: Vec<WikilinkFilePreview> = []
+            let total: i64 = 0
+            for u in updates {
+                files.push(WikilinkFilePreview { path: u.path.clone(), name: base_name(u.path.clone()), links: u.links })
+                total = total + u.links
+            }
+            json_resp(WikilinkPreview { files, totalLinks: total, truncated: trunc })
+        }
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_wiki_apply(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    match auth_root(state, req, "root") {
+        .Ok(root) => {
+            let old_name = base_name(body_str(req, "oldPath"))
+            let new_name = base_name(body_str(req, "newPath"))
+            if old_name.is_empty() || new_name.is_empty() || old_name == new_name {
+                return json_resp(WikilinkApplyResult { filesUpdated: 0, linksUpdated: 0, truncated: false })
+            }
+            let skip: Set<str> = Set.new()
+            for p in body_str_array(req, "skipPaths") {
+                skip.insert(p.clone())
+            }
+            let (updates, trunc) = collect_wikilink_updates(root.clone(), old_name.clone(), new_name.clone(), skip)
+            let fu: i64 = 0
+            let lu: i64 = 0
+            for u in updates {
+                std.sync.Shared.with_mutex(state, { mut b =>
+                    mark_self_write(mut b, u.path.clone(), now_ns())
+                })
+                match atomic_write_text(u.path.clone(), u.content.clone()) {
+                    .Ok(_) => {
+                        fu = fu + 1
+                        lu = lu + u.links
+                    }
+                    .Err(_) => {}
+                }
+            }
+            json_resp(WikilinkApplyResult { filesUpdated: fu, linksUpdated: lu, truncated: trunc })
+        }
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_replace(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let args = ReplaceArgs {
+        root: body_str(req, "root"),
+        query: body_str(req, "query"),
+        replacement: body_str(req, "replacement"),
+        caseSensitive: body_bool(req, "caseSensitive"),
+        useRegex: body_bool(req, "useRegex"),
+        paths: body_str_array(req, "paths"),
+    }
+    let root = match authorized_cp(state, args.root.clone()) {
+        .Ok(c) => c,
+        .Err(e) => return err_json(e.clone()),
+    }
+    result_resp(replace_in_files(state, root, args, now_ns()))
+}
+
+pub fn h_target_get(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let path = query_or_body(req, "path")
+    let cp: str = match authorized_cp(state, path.clone()) {
+        .Ok(c) => c,
+        .Err(_) => match canonical(path.clone()) {
+            .Ok(c) => c,
+            .Err(_) => return json_resp(WordsBody { words: 0 }),
+        },
+    }
+    let words = std.sync.Shared.with_mutex(state, { b => b.session.fileTargets.get_cloned(cp.clone()) })
+    match words {
+        .Some(n) => json_resp(WordsBody { words: n }),
+        .None => json_resp(WordsBody { words: 0 }),
+    }
+}
+
+pub fn h_target_set(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let path = body_str(req, "path")
+    let words_in = body_i64(req, "words", 0)
+    let cp = match authorized_cp(state, path.clone()) {
+        .Ok(c) => c,
+        .Err(e) => return err_json(e.clone()),
+    }
+    std.sync.Shared.with_mutex(state, { mut b =>
+        if words_in <= 0 {
+            b.session.fileTargets.remove(cp.clone())
+        }
+        if words_in > 0 {
+            let w: i64 = if words_in > 1000000 { 1000000 } else { words_in }
+            b.session.fileTargets.insert(cp.clone(), w)
+        }
+    })
+    schedule_persist(state)
+    ok_json()
+}
+
+pub fn h_watch(state: std.sync.Shared<std.sync.Mutex<Backend>>, watch_sink: std.sync.Sink<WatchCmd>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let win = win_of(req)
+    match authorized_cp(state, body_str(req, "path")) {
+        .Ok(cp) => {
+            std.sync.Shared.with_mutex(state, { mut b =>
+                let found: bool = false
+                for (p, w) in b.watchRoots.clone() {
+                    if p == cp && w == win { found = true }
+                }
+                if !found { b.watchRoots.push((cp.clone(), win.clone())) }
+            })
+            let _sent = watch_sink.try_send(WatchCmd.Watch { path: cp.clone(), window: win.clone() })
+            json_resp(PathBody { path: cp })
+        }
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_unwatch(state: std.sync.Shared<std.sync.Mutex<Backend>>, watch_sink: std.sync.Sink<WatchCmd>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let win = win_of(req)
+    let raw = body_str(req, "path")
+    let cp = match canonical(raw.clone()) {
+        .Ok(c) => c,
+        .Err(_) => std.path.normalize(raw.clone()),
+    }
+    std.sync.Shared.with_mutex(state, { mut b =>
+        let kept: Vec<(str, str)> = []
+        for (p, w) in b.watchRoots.clone() {
+            if !(p == cp && w == win) { kept.push((p.clone(), w.clone())) }
+        }
+        b.watchRoots = kept
+    })
+    let _sent2 = watch_sink.try_send(WatchCmd.Unwatch { path: cp.clone(), window: win.clone() })
+    ok_json()
+}
+

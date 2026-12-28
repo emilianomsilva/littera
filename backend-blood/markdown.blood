@@ -1,0 +1,542 @@
+namespace littera
+
+pub struct FmEntry {
+    pub key: str,
+    pub kind: u64,
+    pub scalar: str,
+    pub items: Vec<str>,
+    pub pairs: Vec<(str, str)>,
+}
+
+pub fn escape_attr(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b: [u8] = s
+    for idx in 0..b.len {
+        let c: u8 = b[idx]
+        if c == 38u8 {
+            out.push_str("&amp;")
+        } else if c == 60u8 {
+            out.push_str("&lt;")
+        } else if c == 62u8 {
+            out.push_str("&gt;")
+        } else if c == 34u8 {
+            out.push_str("&#34;")
+        } else if c == 39u8 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+pub fn fm_indent(line: str) -> u64 {
+    let b: [u8] = line
+    let n: u64 = 0
+    for idx in 0..b.len {
+        let c: u8 = b[idx]
+        if c == 32u8 {
+            n = n + 1
+        } else if c == 9u8 {
+            n = n + 2
+        } else {
+            break
+        }
+    }
+    n
+}
+
+pub fn fm_strip_comment(s: str) -> str {
+    let i = (s.find(" #") catch { _ => return s.clone() })
+    s[0..i].trim().clone()
+}
+
+pub fn fm_unquote(s: str) -> str {
+    let t = s.trim().clone()
+    let b: [u8] = t.clone()
+    if b.len >= 2 && b[0] == 34u8 && b[b.len - 1] == 34u8 {
+        let inner = slice_str(t.clone(), 1, t.len() - 1)
+        return inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    }
+    if b.len >= 2 && b[0] == 39u8 && b[b.len - 1] == 39u8 {
+        let inner = slice_str(t.clone(), 1, t.len() - 1)
+        return inner.replace("''", "'")
+    }
+    fm_strip_comment(t.clone())
+}
+
+pub fn fm_parse_kv(s: str) -> Option<(str, str)> {
+    let idx = (s.find(":") catch { _ => return .None })
+    if idx == 0 { return .None }
+    let b: [u8] = s
+    if idx + 1 < b.len && b[idx + 1] != 32u8 && b[idx + 1] != 9u8 { return .None }
+    let key = slice_str(s.clone(), 0, idx).trim().clone()
+    if key.is_empty() { return .None }
+    let val = slice_str(s.clone(), idx + 1, s.len()).trim().clone()
+    .Some((key, val))
+}
+
+pub fn fm_split_inline_list(s: str) -> Vec<str> {
+    if s.len() < 2 { return [] }
+    let inner = slice_str(s.clone(), 1, s.len() - 1).trim().clone()
+    if inner.is_empty() { return [] }
+    let out: Vec<str> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b: [u8] = inner.clone()
+    let mut_quote: u8 = 0
+    let quote: u8 = 0
+    let escaped: bool = false
+    for idx in 0..b.len {
+        let c: u8 = b[idx]
+        if escaped {
+            cur.push_byte(c)
+            escaped = false
+            continue
+        }
+        if c == 92u8 && quote == 34u8 {
+            cur.push_byte(c)
+            escaped = true
+            continue
+        }
+        if quote != 0 {
+            cur.push_byte(c)
+            if c == quote { quote = 0 }
+            continue
+        }
+        if c == 34u8 || c == 39u8 {
+            quote = c
+            cur.push_byte(c)
+            continue
+        }
+        if c == 44u8 {
+            out.push(fm_unquote((cur.to_str() catch { _ => "" }).clone()))
+            cur.clear()
+            continue
+        }
+        cur.push_byte(c)
+    }
+    let last = cur.to_str() catch { _ => "" }
+    if !last.trim().is_empty() || !out.is_empty() {
+        out.push(fm_unquote(last.clone()))
+    }
+    let _mq = mut_quote
+    out
+}
+
+pub fn fm_is_tag_key(key: str) -> bool {
+    let k = std.text.lower(key.trim().clone())
+    k == "tag" || k == "tags" || k == "keyword" || k == "keywords"
+}
+
+pub fn strip_cr(line: str) -> str {
+    if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+}
+
+pub fn parse_frontmatter(lines: Vec<str>) -> Vec<FmEntry> {
+    let entries: Vec<FmEntry> = []
+    let _i: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= lines.len() { break }
+        let raw0 = match lines.get_cloned(i) {
+            .Some(r) => strip_cr(r),
+            .None => break,
+        }
+        let trimmed = raw0.trim().clone()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue(i + 1)
+        }
+        let kv = fm_parse_kv(raw0.trim().clone())
+        match kv {
+            .None => {
+                continue(i + 1)
+            }
+            .Some((key, val)) => {
+                if fm_indent(raw0.clone()) > 3 {
+                    continue(i + 1)
+                }
+                let key_indent: u64 = fm_indent(raw0.clone())
+                let j: u64 = i + 1
+                if val == "|" || val == ">" || val == "|-" || val == ">-" || val == "|+" || val == ">+" {
+                    let folded: bool = val.starts_with(">")
+                    let parts: Vec<str> = []
+                    let block_indent: i64 = -1
+                    let j_after: u64 = j
+                    loop (jj: u64 = j) {
+                        if jj >= lines.len() { break }
+                        let lraw = match lines.get_cloned(jj) {
+                            .Some(r) => strip_cr(r),
+                            .None => break,
+                        }
+                        if lraw.trim().is_empty() {
+                            parts.push("")
+                            j_after = jj + 1
+                            continue(jj + 1)
+                        }
+                        let ind: u64 = fm_indent(lraw.clone())
+                        if block_indent < 0 { block_indent = ind.to_i64() }
+                        if ind.to_i64() < block_indent { break }
+                        let text_part: str = if lraw.len() > (block_indent.to_u64()) { slice_str(lraw.clone(), block_indent.to_u64(), lraw.len()) } else { "" }
+                        parts.push(text_part.trim_end().clone())
+                        j_after = jj + 1
+                        continue(jj + 1)
+                    }
+                    let endp: u64 = parts.len()
+                    loop (k: u64 = 0) {
+                        if k >= endp { break }
+                        let idx: u64 = endp - 1 - k
+                        match parts.get_view(idx) {
+                            .Some(l) => {
+                                if l.is_empty() {
+                                    continue(k + 1)
+                                }
+                                endp = idx + 1
+                                break
+                            }
+                            .None => break,
+                        }
+                    }
+                    let kept_parts: Vec<str> = []
+                    let orig_parts = parts.clone()
+                    for pi in 0..endp {
+                        match orig_parts.get_cloned(pi) {
+                            .Some(l) => kept_parts.push(l.clone()),
+                            .None => {}
+                        }
+                    }
+                    parts = kept_parts
+                    let scalar: str = if folded {
+                        let ne: Vec<str> = []
+                        for p in parts.clone() {
+                            if !p.is_empty() { ne.push(p.clone()) }
+                        }
+                        std.text.join(ne.clone(), " ")
+                    } else {
+                        std.text.join(parts.clone(), "\n")
+                    }
+                    entries.push(FmEntry { key: key.clone(), kind: 0, scalar, items: [], pairs: [] })
+                    continue(j_after)
+                }
+                if val.starts_with("[") && val.ends_with("]") {
+                    let items = fm_split_inline_list(val.clone())
+                    entries.push(FmEntry { key: key.clone(), kind: 1, scalar: "", items, pairs: [] })
+                    continue(i + 1)
+                }
+                if !val.is_empty() {
+                    entries.push(FmEntry { key: key.clone(), kind: 0, scalar: fm_unquote(val.clone()), items: [], pairs: [] })
+                    continue(i + 1)
+                }
+                // Empty value: collect following indented block.
+                let block: Vec<str> = []
+                let j_after2: u64 = j
+                loop (jj: u64 = j) {
+                    if jj >= lines.len() { break }
+                    let lraw = match lines.get_cloned(jj) {
+                        .Some(r) => strip_cr(r),
+                        .None => break,
+                    }
+                    if lraw.trim().is_empty() {
+                        block.push(lraw.clone())
+                        j_after2 = jj + 1
+                        continue(jj + 1)
+                    }
+                    if fm_indent(lraw.clone()) <= key_indent { break }
+                    block.push(lraw.clone())
+                    j_after2 = jj + 1
+                    continue(jj + 1)
+                }
+                let all_list: bool = true
+                let any_nonempty: bool = false
+                for bl in block.clone() {
+                    let bt = bl.trim()
+                    if bt.is_empty() { continue }
+                    any_nonempty = true
+                    if !bt.starts_with("-") { all_list = false }
+                }
+                if any_nonempty && all_list {
+                    let items: Vec<str> = []
+                    for bl in block.clone() {
+                        let bt = bl.trim()
+                        if bt.starts_with("-") {
+                            let rest = bt[1..bt.len()].trim().clone()
+                            items.push(fm_unquote(rest))
+                        }
+                    }
+                    entries.push(FmEntry { key: key.clone(), kind: 1, scalar: "", items, pairs: [] })
+                } else if any_nonempty {
+                    let pairs: Vec<(str, str)> = []
+                    for bl in block.clone() {
+                        let bt = bl.trim().clone()
+                        if bt.is_empty() || bt.starts_with("-") { continue }
+                        match fm_parse_kv(bt.clone()) {
+                            .Some((sk, sv)) => pairs.push((sk.clone(), fm_unquote(sv.clone()))),
+                            .None => {}
+                        }
+                    }
+                    if pairs.is_empty() {
+                        entries.push(FmEntry { key: key.clone(), kind: 0, scalar: "", items: [], pairs: [] })
+                    } else {
+                        entries.push(FmEntry { key: key.clone(), kind: 2, scalar: "", items: [], pairs })
+                    }
+                } else {
+                    entries.push(FmEntry { key: key.clone(), kind: 0, scalar: "", items: [], pairs: [] })
+                }
+                continue(j_after2)
+            }
+        }
+    }
+    entries
+}
+
+pub fn split_frontmatter(content: str) -> (Vec<FmEntry>, str, bool) {
+    let text: str = if content.starts_with("﻿") { content[3..content.len()].clone() } else { content.clone() }
+    let lines = text.split("\n")
+    if lines.is_empty() { return ([], content.clone(), false) }
+    let first = match lines.get_cloned(0) {
+        .Some(f) => strip_cr(f),
+        .None => return ([], content.clone(), false),
+    }
+    if first.trim() != "---" { return ([], content.clone(), false) }
+    let close_idx: u64 = 0
+    let found: bool = false
+    let limit: u64 = if lines.len() > 512 { 512 } else { lines.len() }
+    for idx in 1..limit {
+        match lines.get_cloned(idx) {
+            .Some(ln) => {
+                let t = strip_cr(ln).trim().clone()
+                if t == "---" || t == "..." {
+                    close_idx = idx
+                    found = true
+                    break
+                }
+            }
+            .None => {}
+        }
+    }
+    if !found { return ([], content.clone(), false) }
+    let block: Vec<str> = []
+    for idx in 1..close_idx {
+        match lines.get_cloned(idx) {
+            .Some(ln) => block.push(ln.clone()),
+            .None => {}
+        }
+    }
+    let parsed = parse_frontmatter(block.clone())
+    let non_empty: bool = false
+    for ln in block.clone() {
+        let t = ln.trim()
+        if !t.is_empty() && !t.starts_with("#") { non_empty = true }
+    }
+    if parsed.is_empty() && non_empty { return ([], content.clone(), false) }
+    let rest_lines: Vec<str> = []
+    for idx in (close_idx + 1)..lines.len() {
+        match lines.get_cloned(idx) {
+            .Some(ln) => rest_lines.push(ln.clone()),
+            .None => {}
+        }
+    }
+    (parsed, std.text.join(rest_lines.clone(), "\n"), true)
+}
+
+pub fn render_frontmatter_card(entries: Vec<FmEntry>) -> str {
+    if entries.is_empty() { return "" }
+    let out = "<aside class=\"md-frontmatter\" aria-label=\"Document metadata\">"
+    out.push("<div class=\"md-frontmatter-head\"><span class=\"md-frontmatter-badge\">YAML</span>")
+    let label: str = if entries.len() == 1 { "1 field" } else { "${entries.len()} fields" }
+    out.push("<span class=\"md-frontmatter-count\">${escape_attr(label.clone())}</span></div>")
+    out.push("<dl class=\"md-frontmatter-list\">")
+    for e in entries.clone() {
+        out.push("<div class=\"md-frontmatter-row\"><dt>${escape_attr(e.key.clone())}</dt><dd>")
+        if e.kind == 1 {
+            out.push("<span class=\"md-frontmatter-chips\">")
+            for item in e.items.clone() {
+                if fm_is_tag_key(e.key.clone()) {
+                    out.push("<a class=\"tag\" data-tag=\"${escape_attr(item.clone())}\" href=\"#\">${escape_attr(item.clone())}</a>")
+                } else {
+                    out.push("<span class=\"md-frontmatter-chip\">${escape_attr(item.clone())}</span>")
+                }
+            }
+            out.push("</span>")
+        } else if e.kind == 2 {
+            out.push("<dl class=\"md-frontmatter-sub\">")
+            for (pk, pv) in e.pairs.clone() {
+                out.push("<div class=\"md-frontmatter-row\"><dt>${escape_attr(pk.clone())}</dt><dd>")
+                if pv.is_empty() {
+                    out.push("<span class=\"md-frontmatter-empty\">—</span>")
+                } else {
+                    out.push(escape_attr(pv.clone()))
+                }
+                out.push("</dd></div>")
+            }
+            out.push("</dl>")
+        } else {
+            if e.scalar.is_empty() {
+                out.push("<span class=\"md-frontmatter-empty\">—</span>")
+            } else if fm_is_tag_key(e.key.clone()) {
+                out.push("<a class=\"tag\" data-tag=\"${escape_attr(e.scalar.clone())}\" href=\"#\">${escape_attr(e.scalar.clone())}</a>")
+            } else {
+                out.push(escape_attr(e.scalar.clone()))
+            }
+        }
+        out.push("</dd></div>")
+    }
+    out.push("</dl></aside>")
+    out
+}
+
+pub fn render_markdown(content: str) -> Result<str, ApiError> {
+    if content.len() > 5 * 1024 * 1024 {
+        return err_result(ApiError.io("Document exceeds the 5 MiB preview limit"))
+    }
+    let (entries, body, found) = split_frontmatter(content.clone())
+    let card: str = if found { render_frontmatter_card(entries) } else { "" }
+    let html = md.to_html_with(body.clone(), md.Options.gfm())
+    .Ok("$card${sanitize_links(linkify_html(html.clone()))}")
+}
+
+pub fn sanitize_tag_attrs(tag: str) -> str {
+    let result = tag.clone()
+    for attr in ["href=\"", "src=\""] {
+        let lower = std.text.lower(result.clone())
+        let found = (lower.find(attr) catch { _ => result.len() + 1 })
+        if found > result.len() { continue }
+        let start: u64 = found + attr.len()
+        let rest = slice_str(result.clone(), start, result.len())
+        let end = (rest.find("\"") catch { _ => rest.len() + 1 })
+        if end > rest.len() { continue }
+        let val = std.text.lower(slice_str(result.clone(), start, start + end).trim().clone())
+        if val.starts_with("javascript:") || val.starts_with("vbscript:") || val.starts_with("data:text/html") {
+            result = "${slice_str(result.clone(), 0, start)}#${slice_str(result.clone(), start + end, result.len())}"
+        }
+    }
+    result
+}
+
+pub fn sanitize_links(html: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b: [u8] = html
+    let _i: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= b.len { break }
+        if b[i] == 60u8 {
+            let rest = slice_str(html.clone(), i, html.len())
+            let end = (rest.find(">") catch { _ => rest.len() + 1 })
+            if end <= rest.len() {
+                let tag = slice_str(html.clone(), i, i + end + 1)
+                out.push_str(sanitize_tag_attrs(tag.clone()))
+                continue(i + end + 1)
+            }
+        }
+        out.push_byte(b[i])
+        continue(i + 1)
+    }
+    out.to_str() catch { _ => html.clone() }
+}
+
+pub fn has_prefix_fold(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if sb.len < pb.len { return false }
+    for idx in 0..pb.len {
+        let a: u8 = sb[idx]
+        let c: u8 = pb[idx]
+        if a >= 65u8 && a <= 90u8 { a = a + 32u8 }
+        if c >= 65u8 && c <= 90u8 { c = c + 32u8 }
+        if a != c { return false }
+    }
+    true
+}
+
+pub fn linkify_html(html: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b: [u8] = html
+    let skip_tag = ""
+    let _i: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= b.len { break }
+        if skip_tag.is_empty() && b[i] == 60u8 {
+            let rest = slice_str(html.clone(), i, html.len())
+            let end = (rest.find(">") catch { _ => rest.len() + 1 })
+            if end <= rest.len() {
+                let tag = slice_str(html.clone(), i, i + end + 1)
+                let lower = std.text.lower(tag.clone())
+                if lower.starts_with("<pre") {
+                    skip_tag = "pre"
+                } else if lower.starts_with("<code") {
+                    skip_tag = "code"
+                } else if lower.starts_with("<a ") || lower.starts_with("<a>") {
+                    skip_tag = "a"
+                }
+                out.push_str(tag.clone())
+                continue(i + end + 1)
+            }
+        }
+        if !skip_tag.is_empty() {
+            let close_tag = "</$skip_tag"
+            let rest = slice_str(html.clone(), i, html.len())
+            if has_prefix_fold(rest.clone(), close_tag.clone()) {
+                let end = (rest.find(">") catch { _ => rest.len() + 1 })
+                if end <= rest.len() {
+                    out.push_str(slice_str(html.clone(), i, i + end + 1))
+                    skip_tag = ""
+                    continue(i + end + 1)
+                }
+            }
+            out.push_byte(b[i])
+            continue(i + 1)
+        }
+        let bang: bool = b[i] == 33u8 && i + 2 < b.len && b[i + 1] == 91u8 && b[i + 2] == 91u8
+        let plain: bool = b[i] == 91u8 && i + 1 < b.len && b[i + 1] == 91u8
+        if !bang && !plain {
+            if b[i] == 35u8 && (i == 0 || !(is_alnum_byte(b[i - 1]) || b[i - 1] == 95u8 || b[i - 1] == 38u8)) {
+                let j_end: u64 = i + 1
+                loop (j: u64 = i + 1) {
+                    if j >= b.len { break }
+                    let c: u8 = b[j]
+                    if !(is_word_byte(c) || c == 47u8) { break }
+                    j_end = j + 1
+                    continue(j + 1)
+                }
+                let j: u64 = j_end
+                if j > i + 1 {
+                    let tag = slice_str(html.clone(), i + 1, j)
+                    out.push_str("<a class=\"tag\" data-tag=\"${escape_attr(tag.clone())}\">#${escape_attr(tag.clone())}</a>")
+                    continue(j)
+                }
+            }
+            out.push_byte(b[i])
+            continue(i + 1)
+        }
+        let open_len: u64 = if bang { 3 } else { 2 }
+        let rest = slice_str(html.clone(), i + open_len, html.len())
+        let close_rel = (rest.find("]]") catch { _ => rest.len() + 1 })
+        if close_rel <= rest.len() {
+            let inner = slice_str(html.clone(), i + open_len, i + open_len + close_rel)
+            let target_part = inner.clone()
+            let alias = inner.clone()
+            let pipe = (inner.find("|") catch { _ => inner.len() })
+            if pipe < inner.len() {
+                target_part = slice_str(inner.clone(), 0, pipe)
+                alias = slice_str(inner.clone(), pipe + 1, inner.len())
+            }
+            let target = target_part.clone()
+            let hash = (target_part.find("#") catch { _ => target_part.len() })
+            if hash < target_part.len() {
+                target = slice_str(target_part.clone(), 0, hash)
+            }
+            target = target.trim().clone()
+            if !target.is_empty() {
+                let cls: str = if bang { "wl wl-embed" } else { "wl" }
+                let emb: str = if bang { "1" } else { "0" }
+                out.push_str("<a class=\"$cls\" data-target=\"${escape_attr(target.clone())}\" data-embed=\"$emb\" href=\"#\">${escape_attr(alias.trim().clone())}</a>")
+                continue(i + open_len + close_rel + 2)
+            }
+        }
+        out.push_str(slice_str(html.clone(), i, i + open_len))
+        continue(i + open_len)
+    }
+    out.to_str() catch { _ => html.clone() }
+}
+
+pub fn is_alnum_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}

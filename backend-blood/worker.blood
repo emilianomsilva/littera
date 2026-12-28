@@ -1,0 +1,18 @@
+namespace littera
+
+layer Littera.Worker(state: std.sync.Shared<std.sync.Mutex<Backend>>, lsp_sessions: std.sync.Shared<std.sync.Mutex<Vec<LspSessionEntry>>>, move token: str): http.WorkerHandler needs { std.sys.Fs, std.sys.Process, LocalEnv, std.sys.Clock, http.Client, std.tasks.Tasks } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rid = base_id_of(meta.route_id)
+        if req.method() == .Options {
+            return .Reply(cors_wrap(req, http.Response.no_content()))
+        }
+        if !authorized_req(req, token) {
+            return .Reply(err_json(ApiError { code: "unauthorized", message: "bad token", status: 401 }))
+        }
+        let t0 = std.perf.now_ns()
+        let resp = dispatch_heavy(state, lsp_sessions, req, rid)
+        let t1 = std.perf.now_ns()
+        if t1 > t0 { record_perf(state, rid, t1 - t0) }
+        .Reply(cors_wrap(req, move resp))
+    }
+}

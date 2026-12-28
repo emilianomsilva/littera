@@ -1,0 +1,746 @@
+namespace littera
+
+// Minimal tinymist LSP client: one short-lived process per request
+// (initialize -> didOpen -> request -> abort). Slower than Go's persistent
+// client but robust; a persistent client behind the same handlers is a
+// later optimization.
+
+pub fn file_uri(path: str) -> str {
+    let out = "file://"
+    for seg in path.split("/") {
+        if path.starts_with("/") && seg.is_empty() {
+            continue
+        }
+        out.push("/")
+        out.push(percent_escape_seg(seg.clone()))
+    }
+    if out == "file://" { out.push("/") }
+    out
+}
+
+pub fn tinymist_bin_args() -> Option<(str, Vec<str>)> needs { std.sys.Fs, LocalEnv } {
+    let custom = LocalEnv.var("LITTERA_TINYMIST_BIN") ?? ""
+    let bin: str = if !custom.is_empty() {
+        match lookup_bin(custom.clone()) {
+            .Some(p) => p,
+            .None => return .None,
+        }
+    } else {
+        match lookup_bin("tinymist") {
+            .Some(p) => p,
+            .None => {
+                let home = home_dir()
+                if home.is_empty() { return .None }
+                let cand = std.path.join(home.clone(), ".local/bin/tinymist")
+                let exists = std.sys.Fs.exists(cand.clone()) catch { _ => false }
+                if !exists { return .None }
+                cand
+            }
+        }
+    }
+    let raw_args = LocalEnv.var("LITTERA_TINYMIST_ARGS") ?? ""
+    let args: Vec<str> = if raw_args.trim().is_empty() { ["lsp"] } else { fields_ws(raw_args.clone()) }
+    .Some((bin, args))
+}
+
+pub struct LspClient {
+    pub child: std.sys.IoChild,
+    pub buf: std.bytes.Bytes,
+    pub next_id: i64,
+}
+
+pub fn lsp_write(mut client: LspClient, payload: str) -> Result<(), ApiError> needs { std.sys.Process } {
+    let frame = "Content-Length: ${payload.len()}\r\n\r\n$payload"
+    let _w = client.child.write_all(frame.clone()) catch { _ => return err_result(ApiError.new("lsp", "tinymist write failed")) }
+    .Ok(())
+}
+
+pub fn lsp_try_frame(buf: std.bytes.Bytes) -> Option<(str, std.bytes.Bytes)> {
+    let text = buf.to_str() catch { _ => return .None }
+    let hpos = (text.find("\r\n\r\n") catch { _ => return .None })
+    let header = slice_str(text.clone(), 0, hpos)
+    let cpos = (header.find("Content-Length:") catch { _ => return .None })
+    let after = slice_str(header.clone(), cpos + 15, header.len())
+    let num_end = (after.find("\r") catch { _ => after.len() })
+    let n_str = slice_str(after.clone(), 0, num_end).trim().clone()
+    let n = std.num.parse_u64(n_str) catch { _ => return .None }
+    let body_start: u64 = hpos + 4
+    if body_start > text.len() { return .None }
+    if n > text.len() - body_start { return .None }
+    let body = slice_str(text.clone(), body_start, body_start + n)
+    let rest = slice_str(text.clone(), body_start + n, text.len())
+    let nbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    nbuf.push_str(rest.clone())
+    .Some((body, nbuf))
+}
+
+pub fn lsp_read_response(mut client: LspClient, want_id: i64, deadline_ns: u64) -> Result<str, ApiError> needs { std.sys.Process, std.sys.Clock } {
+    loop {
+        match lsp_try_frame(client.buf.clone()) {
+            .Some(frame) => {
+                let (body, rest) = frame
+                client.buf = rest
+                let cur = std.json.Cursor.new(body.clone())
+                let has_method: bool = match (cur.opt_field("method") catch { _ => .None }) {
+                    .Some(_) => true,
+                    .None => false,
+                }
+                let id_opt = cur.opt_field("id") catch { _ => .None }
+                match id_opt {
+                    .Some(idc) => {
+                        let mid: i64 = idc.as_i64() catch { _ => -999 }
+                        if has_method {
+                            let resp = "{\"jsonrpc\":\"2.0\",\"id\":$mid,\"result\":null}"
+                            let w = lsp_write(mut client, resp.clone())
+                            match w {
+                                .Err(e) => return .Err(e),
+                                .Ok(_) => {}
+                            }
+                            continue
+                        }
+                        if mid == want_id {
+                            let err_f = cur.opt_field("error") catch { _ => .None }
+                            match err_f {
+                                .Some(_) => return err_result(ApiError.new("lsp", "tinymist request failed")),
+                                .None => {
+                                    let res = cur.field("result") catch { _ => return .Ok("null") }
+                                    let raw = res.raw() catch { _ => return .Ok("null") }
+                                    let rb: std.bytes.Bytes = std.bytes.Bytes.new()
+                                    rb.push_bytes(raw)
+                                    return .Ok(rb.to_str() catch { _ => "null" })
+                                }
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                continue
+            }
+            .None => {}
+        }
+        if std.sys.Clock.now() > deadline_ns {
+            return err_result(ApiError.new("lsp", "tinymist request timed out"))
+        }
+        let n = client.child.read_stdout_within(mut client.buf, 250_000_000) catch {
+            std.sys.IoError { kind: .TimedOut, path: _ } => 18446744073709551615u64,
+            std.sys.IoError { kind: _, path: _ } => return err_result(ApiError.new("lsp", "tinymist read failed")),
+        }
+        if n == 18446744073709551615u64 {
+            continue
+        }
+        if n == 0 {
+            return err_result(ApiError.new("lsp", "tinymist closed the connection"))
+        }
+    }
+}
+
+pub fn lsp_request(mut client: LspClient, method: str, params: str) -> Result<str, ApiError> needs { std.sys.Process, std.sys.Clock } {
+    let id: i64 = client.next_id
+    client.next_id = client.next_id + 1
+    let payload = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${std.json.encode(method.clone())},\"params\":$params}"
+    let w = lsp_write(mut client, payload.clone())
+    match w {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {}
+    }
+    let deadline: u64 = std.sys.Clock.now() + 8_000_000_000
+    lsp_read_response(mut client, id, deadline)
+}
+
+pub fn lsp_notify(mut client: LspClient, method: str, params: str) -> Result<(), ApiError> needs { std.sys.Process } {
+    let payload = "{\"jsonrpc\":\"2.0\",\"method\":${std.json.encode(method.clone())},\"params\":$params}"
+    lsp_write(mut client, payload)
+}
+
+pub fn lsp_roundtrip(bin: str, args: Vec<str>, root: str, uri: str, content: str, method: str, params: str) -> Result<str, ApiError> needs { std.sys.Fs, LocalEnv, std.sys.Process, std.sys.Clock } {
+    let cmd = make_cmd(bin.clone(), args.clone(), root.clone(), 0)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { _ => return err_result(ApiError.new("lsp", "failed to start tinymist")) }
+    let client = LspClient { child, buf: std.bytes.Bytes.new(), next_id: 1 }
+    let init_params = "{\"processId\":null,\"clientInfo\":{\"name\":\"littera\",\"version\":\"1.0.0\"},\"rootPath\":${std.json.encode(root.clone())},\"rootUri\":${std.json.encode(file_uri(root.clone()))},\"capabilities\":{\"workspace\":{\"applyEdit\":false,\"configuration\":true,\"workspaceFolders\":true},\"textDocument\":{\"synchronization\":{\"dynamicRegistration\":false},\"completion\":{\"dynamicRegistration\":false},\"hover\":{\"dynamicRegistration\":false},\"definition\":{\"dynamicRegistration\":false},\"formatting\":{\"dynamicRegistration\":false}},\"general\":{\"positionEncodings\":[\"utf-16\"]}}}"
+    let start_result: Result<(), ApiError> = {
+        let init_r = lsp_request(mut client, "initialize", init_params.clone())
+        match init_r {
+            .Err(e) => .Err(e),
+            .Ok(_) => {
+                let n = lsp_notify(mut client, "initialized", "{}")
+                match n {
+                    .Err(e) => .Err(e),
+                    .Ok(_) => .Ok(()),
+                }
+            }
+        }
+    }
+    match start_result {
+        .Err(e) => {
+            client.child.abort()
+            return .Err(e)
+        }
+        .Ok(_) => {}
+    }
+    let did_open = "{\"textDocument\":{\"uri\":${std.json.encode(uri.clone())},\"languageId\":\"typst\",\"version\":1,\"text\":${std.json.encode(content.clone())}}}"
+    let n2 = lsp_notify(mut client, "textDocument/didOpen", did_open.clone())
+    match n2 {
+        .Err(e) => {
+            client.child.abort()
+            return .Err(e)
+        }
+        .Ok(_) => {}
+    }
+    let result = lsp_request(mut client, method.clone(), params.clone())
+    client.child.abort()
+    result
+}
+
+pub fn tinymist_root_for(state: std.sync.Shared<std.sync.Mutex<Backend>>, cp: str) -> str needs { std.sys.Fs } {
+    let (root, desc) = project_locate(cp.clone())
+    match desc {
+        .Some(_) => {
+            if !root.is_empty() {
+                if is_authorized_cp_now(state, root.clone()) { return root }
+            }
+        }
+        .None => {}
+    }
+    let best = std.sync.Shared.with_mutex(state, { b =>
+        let hit = ""
+        for r in b.roots.items_view() {
+            if is_within_base(r.clone(), cp.clone()) && r.len() > hit.len() {
+                hit = r.clone()
+            }
+        }
+        hit
+    })
+    if !best.is_empty() { return best }
+    parent_of(cp.clone())
+}
+
+pub fn typst_lsp_path(state: std.sync.Shared<std.sync.Mutex<Backend>>, path: str) -> Result<str, ApiError> needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return err_result(ApiError.new("invalid_path", "Open a saved Typst file to use tinymist"))
+    }
+    authorized_cp(state, path.clone())
+}
+
+pub fn lsp_missing_bin() -> ApiError {
+    ApiError.new("not_found", "tinymist (Typst LSP) not found on PATH or ~/.local/bin/tinymist; install it to enable Typst completion, hover, go-to-definition and formatting")
+}
+
+pub fn flatten_markup(cur: std.json.Cursor) -> str {
+    let kind = cur.kind() catch { _ => return "" }
+    match kind {
+        .Str => cur.as_str() catch { _ => "" },
+        .Array => {
+            let parts: Vec<str> = []
+            let items = cur
+            loop {
+                let item = items.next_elem() catch { _ => break }
+                match item {
+                    .Some(el) => {
+                        let t = flatten_markup(el)
+                        if !t.trim().is_empty() { parts.push(t) }
+                    }
+                    .None => break,
+                }
+            }
+            std.text.join(parts.clone(), "\n\n")
+        }
+        .Object => {
+            let v = cur.field("value") catch { _ => return "" }
+            flatten_markup(v)
+        }
+        _ => "",
+    }
+}
+
+pub fn flatten_label_details(cur: std.json.Cursor) -> str {
+    let kind = cur.kind() catch { _ => return "" }
+    match kind {
+        .Str => cur.as_str() catch { _ => "" },
+        .Object => {
+            let parts: Vec<str> = []
+            for key in ["detail", "description", "value"] {
+                match (cur.opt_field(key) catch { _ => .None }) {
+                    .Some(f) => {
+                        let t = f.as_str() catch { _ => "" }
+                        if !t.trim().is_empty() { parts.push(t) }
+                    }
+                    .None => {}
+                }
+            }
+            std.text.join(parts.clone(), " ")
+        }
+        _ => "",
+    }
+}
+
+pub fn parse_completion_items(raw: str) -> Vec<TypstCompletionItem> {
+    if raw.trim().is_empty() || raw.trim() == "null" { return [] }
+    let cur = std.json.Cursor.new(raw.clone())
+    let kind = cur.kind() catch { _ => return [] }
+    let items_cur: std.json.Cursor = cur
+    match kind {
+        .Object => {
+            let f = cur.field("items") catch { _ => return [] }
+            items_cur = f
+        }
+        .Array => {}
+        _ => return [],
+    }
+    let out: Vec<TypstCompletionItem> = []
+    loop {
+        let item = items_cur.next_elem() catch { _ => break }
+        match item {
+            .None => break,
+            .Some(el) => {
+                let label = el.str_or("label", "") ?? ""
+                let detail = el.str_or("detail", "") ?? ""
+                let documentation = ""
+                match (el.opt_field("documentation") catch { _ => .None }) {
+                    .Some(dc) => documentation = flatten_markup(dc),
+                    .None => {}
+                }
+                if detail.trim().is_empty() {
+                    match (el.opt_field("labelDetails") catch { _ => .None }) {
+                        .Some(lc) => {
+                            let ld = flatten_label_details(lc)
+                            if !ld.is_empty() { detail = ld }
+                        }
+                        .None => {}
+                    }
+                }
+                let insert_text = el.str_or("insertText", "") ?? ""
+                match (el.opt_field("textEdit") catch { _ => .None }) {
+                    .Some(tc) => {
+                        let nt = tc.str_or("newText", "") ?? ""
+                        if !nt.is_empty() { insert_text = nt }
+                    }
+                    .None => {}
+                }
+                if insert_text.is_empty() { insert_text = label.clone() }
+                out.push(TypstCompletionItem {
+                    label: label.clone(),
+                    kind: (el.i64_or("kind", 0) ?? 0),
+                    detail,
+                    documentation,
+                    insertText: insert_text,
+                    sortText: el.str_or("sortText", "") ?? "",
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_hover_text(raw: str) -> str {
+    if raw.trim().is_empty() || raw.trim() == "null" { return "" }
+    let cur = std.json.Cursor.new(raw.clone())
+    let kind = cur.kind() catch { _ => return "" }
+    match kind {
+        .Object => {
+            let f = cur.field("contents") catch { _ => return "" }
+            flatten_markup(f)
+        }
+        _ => flatten_markup(cur),
+    }
+}
+
+pub fn parse_locations(raw: str) -> Vec<TypstLocation> {
+    if raw.trim().is_empty() || raw.trim() == "null" { return [] }
+    let cur = std.json.Cursor.new(raw.clone())
+    let kind = cur.kind() catch { _ => return [] }
+    match kind {
+        .Array => {
+            let out: Vec<TypstLocation> = []
+            loop {
+                let item = cur.next_elem() catch { _ => break }
+                match item {
+                    .None => break,
+                    .Some(el) => {
+                        match location_from(el) {
+                            .Some(loc) => out.push(loc),
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            out
+        }
+        .Object => match location_from(cur) {
+            .Some(loc) => [loc],
+            .None => [],
+        },
+        _ => [],
+    }
+}
+
+pub fn location_from(el: std.json.Cursor) -> Option<TypstLocation> {
+    let from_link: bool = match (el.opt_field("targetUri") catch { _ => .None }) {
+        .Some(_) => true,
+        .None => false,
+    }
+    if from_link {
+        let uri = el.str_or("targetUri", "") ?? ""
+        let range_c = el.field("targetRange") catch { _ => return .None }
+        let range = range_c.decode<LspRange>() catch { _ => return .None }
+        return .Some(TypstLocation { uri, range })
+    }
+    let uri = el.str_or("uri", "") ?? ""
+    if uri.is_empty() { return .None }
+    let range_c = el.field("range") catch { _ => return .None }
+    let range = range_c.decode<LspRange>() catch { _ => return .None }
+    .Some(TypstLocation { uri, range })
+}
+
+pub fn decode_cp_at(s: str, idx: u64) -> (u32, u64) {
+    let b: [u8] = s
+    if idx >= b.len { return (0, 0) }
+    let c0: u8 = b[idx]
+    if c0 < 128u8 { return (c0.to_u32(), 1) }
+    if c0 < 224u8 && idx + 1 < b.len {
+        return (((c0 - 192u8).to_u32() * 64) + ((b[idx + 1] - 128u8).to_u32()), 2)
+    }
+    if c0 < 240u8 && idx + 2 < b.len {
+        return (((c0 - 224u8).to_u32() * 4096) + ((b[idx + 1] - 128u8).to_u32() * 64) + ((b[idx + 2] - 128u8).to_u32()), 3)
+    }
+    if idx + 3 < b.len {
+        return (((c0 - 240u8).to_u32() * 262144) + ((b[idx + 1] - 128u8).to_u32() * 4096) + ((b[idx + 2] - 128u8).to_u32() * 64) + ((b[idx + 3] - 128u8).to_u32()), 4)
+    }
+    (0xFFFD, 1)
+}
+
+pub fn utf16_len_of(cp: u32) -> u64 {
+    if cp > 0xFFFF { 2 } else { 1 }
+}
+
+pub fn offset_of_pos(content: str, line_in: i64, char16: i64) -> u64 {
+    let line: i64 = line_in
+    if line < 0 { line = 0 }
+    let remaining_lines: i64 = line
+    let idx: u64 = 0
+    let b: [u8] = content
+    loop {
+        if idx >= b.len { break }
+        if remaining_lines <= 0 { break }
+        if b[idx] == 10u8 {
+            remaining_lines = remaining_lines - 1
+            if remaining_lines <= 0 {
+                idx = idx + 1
+                break
+            }
+        }
+        idx = idx + 1
+    }
+    let target: u64 = if char16 < 0 { 0 } else { char16.to_u64() }
+    let units: u64 = 0
+    loop {
+        if idx >= b.len || units >= target { break }
+        if b[idx] == 10u8 { break }
+        let (cp, len) = decode_cp_at(content.clone(), idx)
+        if len == 0 { break }
+        units = units + utf16_len_of(cp)
+        idx = idx + len
+    }
+    idx
+}
+
+pub struct TextEditRaw {
+    pub range: LspRange,
+    pub newText: str,
+}
+
+pub fn apply_edits(content: str, edits: Vec<TextEditRaw>) -> str {
+    let sorted: Vec<TextEditRaw> = edits.clone()
+    sorted.sort_by({ a, b =>
+        if a.range.start.line != b.range.start.line {
+            if a.range.start.line < b.range.start.line { .Greater } else { .Less }
+        } else if a.range.start.character != b.range.start.character {
+            if a.range.start.character < b.range.start.character { .Greater } else { .Less }
+        } else {
+            .Equal
+        }
+    })
+    let out = content.clone()
+    for e in sorted {
+        let start = offset_of_pos(out.clone(), e.range.start.line, e.range.start.character)
+        let end0 = offset_of_pos(out.clone(), e.range.end.line, e.range.end.character)
+        let end = if end0 < start { start } else { end0 }
+        out = "${slice_str(out.clone(), 0, start)}${e.newText.clone()}${slice_str(out.clone(), end, out.len())}"
+    }
+    out
+}
+
+pub fn parse_text_edits(raw: str) -> Vec<TextEditRaw> {
+    if raw.trim().is_empty() || raw.trim() == "null" { return [] }
+    let cur = std.json.Cursor.new(raw.clone())
+    let kind = cur.kind() catch { _ => return [] }
+    match kind {
+        .Array => {
+            let out: Vec<TextEditRaw> = []
+            loop {
+                let item = cur.next_elem() catch { _ => break }
+                match item {
+                    .None => break,
+                    .Some(el) => {
+                        let range_c = el.field("range") catch { _ => continue }
+                        let r = range_c.decode<LspRange>() catch { _ => continue }
+                        let nt = el.str_or("newText", "") ?? ""
+                        out.push(TextEditRaw { range: r, newText: nt })
+                    }
+                }
+            }
+            out
+        }
+        _ => [],
+    }
+}
+
+pub fn lsp_op(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request, method: str, params_of: fn(str, i64, i64) -> str, line: i64, character: i64) -> Result<str, ApiError> needs { std.sys.Fs, LocalEnv, std.sys.Process, std.sys.Clock } {
+    let path = body_str(req, "path")
+    let content = body_str(req, "content")
+    let cp = match typst_lsp_path(state, path.clone()) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let bin_args = match tinymist_bin_args() {
+        .Some(v) => v,
+        .None => return .Err(lsp_missing_bin()),
+    }
+    let (bin, args) = bin_args
+    let root = tinymist_root_for(state, cp.clone())
+    let uri = file_uri(cp.clone())
+    let params = params_of(uri.clone(), line, character)
+    lsp_roundtrip(bin.clone(), args.clone(), root.clone(), uri.clone(), content.clone(), method.clone(), params.clone())
+}
+
+pub fn h_typst_lsp_complete(sessions: std.sync.Shared<std.sync.Mutex<Vec<LspSessionEntry>>>, state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, std.sys.Process, std.sys.Clock } {
+    let line: i64 = body_i64(req, "line", 0)
+    let character: i64 = body_i64(req, "character", 0)
+    if line < 0 || character < 0 {
+        return json_resp(ItemsBody { items: [] })
+    }
+    match lsp_persistent_op(sessions, state, req, "textDocument/completion", { uri, ln, ch => "{\"textDocument\":{\"uri\":${std.json.encode(uri.clone())}},\"position\":{\"line\":$ln,\"character\":$ch},\"context\":{\"triggerKind\":1}}" }, line, character) {
+        .Ok(raw) => json_resp(ItemsBody { items: parse_completion_items(raw.clone()) }),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_typst_lsp_hover(sessions: std.sync.Shared<std.sync.Mutex<Vec<LspSessionEntry>>>, state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, std.sys.Process, std.sys.Clock } {
+    let line: i64 = body_i64(req, "line", 0)
+    let character: i64 = body_i64(req, "character", 0)
+    if line < 0 || character < 0 {
+        return json_resp(ContentsBody { contents: "" })
+    }
+    match lsp_persistent_op(sessions, state, req, "textDocument/hover", { uri, ln, ch => "{\"textDocument\":{\"uri\":${std.json.encode(uri.clone())}},\"position\":{\"line\":$ln,\"character\":$ch}}" }, line, character) {
+        .Ok(raw) => json_resp(ContentsBody { contents: parse_hover_text(raw.clone()) }),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_typst_lsp_definition(sessions: std.sync.Shared<std.sync.Mutex<Vec<LspSessionEntry>>>, state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, std.sys.Process, std.sys.Clock } {
+    let line: i64 = body_i64(req, "line", 0)
+    let character: i64 = body_i64(req, "character", 0)
+    if line < 0 || character < 0 {
+        return json_resp(IdListBody { locations: [] })
+    }
+    match lsp_persistent_op(sessions, state, req, "textDocument/definition", { uri, ln, ch => "{\"textDocument\":{\"uri\":${std.json.encode(uri.clone())}},\"position\":{\"line\":$ln,\"character\":$ch}}" }, line, character) {
+        .Ok(raw) => json_resp(IdListBody { locations: parse_locations(raw.clone()) }),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_typst_lsp_format(sessions: std.sync.Shared<std.sync.Mutex<Vec<LspSessionEntry>>>, state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, std.sys.Process, std.sys.Clock } {
+    let content = body_str(req, "content")
+    match lsp_persistent_op(sessions, state, req, "textDocument/formatting", { uri, _ln, _ch => "{\"textDocument\":{\"uri\":${std.json.encode(uri.clone())}},\"options\":{\"tabSize\":2,\"insertSpaces\":true}}" }, 0, 0) {
+        .Ok(raw) => {
+            let edits = parse_text_edits(raw.clone())
+            if edits.is_empty() {
+                return json_resp(TextBody { text: content.clone() })
+            }
+            json_resp(TextBody { text: apply_edits(content.clone(), edits) })
+        }
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub struct LspDocState {
+    pub uri: str,
+    pub version: u64,
+    pub content: str,
+}
+
+pub struct LspSession {
+    pub root: str,
+    pub client: LspClient,
+    pub docs: Vec<LspDocState>,
+    pub dead: bool,
+}
+
+pub struct LspSessionEntry {
+    pub root: str,
+    pub handle: std.sync.Shared<std.sync.Mutex<Vec<LspSession>>>,
+}
+
+pub fn lsp_start_session(bin: str, args: Vec<str>, root: str, mut err_out: Option<ApiError>) -> Option<LspSession> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = make_cmd(bin.clone(), args.clone(), root.clone(), 0)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { _ => {
+        err_out = .Some(ApiError.new("lsp", "failed to start tinymist"))
+        return .None
+    } }
+    let client = LspClient { child, buf: std.bytes.Bytes.new(), next_id: 1 }
+    let uri = file_uri(root.clone())
+    let init_params = "{\"processId\":null,\"clientInfo\":{\"name\":\"littera\",\"version\":\"1.0.0\"},\"rootPath\":${std.json.encode(root.clone())},\"rootUri\":${std.json.encode(uri.clone())},\"capabilities\":{\"workspace\":{\"applyEdit\":false,\"configuration\":true,\"workspaceFolders\":true},\"textDocument\":{\"synchronization\":{\"dynamicRegistration\":false},\"completion\":{\"dynamicRegistration\":false},\"hover\":{\"dynamicRegistration\":false},\"definition\":{\"dynamicRegistration\":false},\"formatting\":{\"dynamicRegistration\":false}},\"general\":{\"positionEncodings\":[\"utf-16\"]}}}"
+    let init_r = lsp_request(mut client, "initialize", init_params.clone())
+    match init_r {
+        .Err(e) => {
+            client.child.abort()
+            err_out = .Some(e)
+            return .None
+        }
+        .Ok(_) => {}
+    }
+    let n = lsp_notify(mut client, "initialized", "{}")
+    match n {
+        .Err(e) => {
+            client.child.abort()
+            err_out = .Some(e)
+            return .None
+        }
+        .Ok(_) => {}
+    }
+    .Some(LspSession { root: root.clone(), client, docs: [], dead: false })
+}
+
+pub fn lsp_sync_doc(mut s: LspSession, uri: str, content: str) -> Result<(), ApiError> needs { std.sys.Process } {
+    let idx: Option<u64> = {
+        let i: u64 = 0
+        let found: Option<u64> = .None
+        for d in s.docs.view_of() {
+            if d.uri == uri {
+                found = .Some(i)
+                break
+            }
+            i = i + 1
+        }
+        found
+    }
+    match idx {
+        .None => {
+            let params = "{\"textDocument\":{\"uri\":${std.json.encode(uri.clone())},\"languageId\":\"typst\",\"version\":1,\"text\":${std.json.encode(content.clone())}}}"
+            let r = lsp_notify(mut s.client, "textDocument/didOpen", params)
+            match r {
+                .Err(e) => return .Err(e),
+                .Ok(_) => {}
+            }
+            s.docs.push(LspDocState { uri: uri.clone(), version: 1, content: content.clone() })
+            .Ok(())
+        }
+        .Some(i) => {
+            let doc = match s.docs.get_cloned(i) {
+                .Some(d) => d,
+                .None => return .Ok(()),
+            }
+            let doc = doc
+            if doc.content == content { return .Ok(()) }
+            let new_version = doc.version + 1
+            let params = "{\"textDocument\":{\"uri\":${std.json.encode(uri.clone())},\"version\":$new_version},\"contentChanges\":[{\"text\":${std.json.encode(content.clone())}}]}"
+            let r = lsp_notify(mut s.client, "textDocument/didChange", params)
+            match r {
+                .Err(e) => return .Err(e),
+                .Ok(_) => {}
+            }
+            let nd = LspDocState { uri: uri.clone(), version: new_version, content: content.clone() }
+            let keep = nd.clone()
+            let _old = s.docs.replace(i, move nd) catch { _ => keep }
+            .Ok(())
+        }
+    }
+}
+
+pub fn lsp_persistent_op(sessions: std.sync.Shared<std.sync.Mutex<Vec<LspSessionEntry>>>, state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request, method: str, params_of: fn(str, i64, i64) -> str, line: i64, character: i64) -> Result<str, ApiError> needs { std.sys.Fs, LocalEnv, std.sys.Process, std.sys.Clock } {
+    let path = body_str(req, "path")
+    let content = body_str(req, "content")
+    let cp = match typst_lsp_path(state, path.clone()) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let bin_args = match tinymist_bin_args() {
+        .Some(v) => v,
+        .None => return .Err(lsp_missing_bin()),
+    }
+    let (bin, args) = bin_args
+    let root = tinymist_root_for(state, cp.clone())
+    let uri = file_uri(cp.clone())
+    let params = params_of(uri.clone(), line, character)
+    // Short outer lock: obtain or create the per-root session handle so IPC
+    // requests on one project root never block other roots.
+    let handle: std.sync.Shared<std.sync.Mutex<Vec<LspSession>>> = std.sync.Shared.with_mutex(sessions, { mut list =>
+        for entry in list.view_of() {
+            if entry.root == root {
+                return entry.handle.share()
+            }
+        }
+        let h: std.sync.Shared<std.sync.Mutex<Vec<LspSession>>> = std.sync.Shared.new_mutex(Vec.new())
+        let h_ret = h.share()
+        list.push(LspSessionEntry { root: root.clone(), handle: move h })
+        h_ret
+    })
+    let out: Result<str, ApiError> = std.sync.Shared.with_mutex(handle, { mut list =>
+        let need_start: bool = {
+            let need: bool = list.is_empty()
+            for s in list.view_of() {
+                if s.dead { need = true }
+            }
+            need
+        }
+        if need_start {
+            while !list.is_empty() {
+                let prev = list.remove(0) catch { _ => break }
+                prev.client.child.abort()
+            }
+            let err_out: Option<ApiError> = .None
+            match lsp_start_session(bin.clone(), args.clone(), root.clone(), mut err_out) {
+                .None => return match err_out {
+                    .Some(e) => .Err(e),
+                    .None => err_result(ApiError.new("lsp", "failed to start tinymist")),
+                },
+                .Some(ns) => list.push(move ns),
+            }
+        }
+        let result: Result<str, ApiError> = err_result(ApiError.new("lsp", "session missing"))
+        let failed: bool = false
+        for mut_s in mut list {
+            match lsp_sync_doc(mut mut_s, uri.clone(), content.clone()) {
+                .Err(e) => {
+                    mut_s.dead = true
+                    failed = true
+                    result = .Err(e)
+                }
+                .Ok(_) => {
+                    match lsp_request(mut mut_s.client, method.clone(), params.clone()) {
+                        .Err(e) => {
+                            mut_s.dead = true
+                            failed = true
+                            result = .Err(e)
+                        }
+                        .Ok(v) => { result = .Ok(v) }
+                    }
+                }
+            }
+        }
+        if failed {
+            while !list.is_empty() {
+                let dead_s = list.remove(0) catch { _ => break }
+                dead_s.client.child.abort()
+            }
+        }
+        result
+    })
+    // Release our shared reference to the per-root handle; the entry in
+    // `sessions` keeps the persistent tinymist process alive across calls.
+    std.sync.Shared.release_mutex_with(move handle) { move list =>
+        for s in move list {
+            s.client.child.abort()
+        }
+    }
+    out
+}

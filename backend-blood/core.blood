@@ -1,0 +1,1256 @@
+namespace littera
+
+// Document/workspace/window operations. Pattern throughout: canonicalize and
+// do file IO outside the mutex, hold it only for short in-memory updates,
+// clone a snapshot, then persist outside the lock (the Go freeze fix).
+
+pub fn snapshot_backend(state: std.sync.Shared<std.sync.Mutex<Backend>>) -> Backend {
+    std.sync.Shared.with_mutex(state, { b => b.clone() })
+}
+
+pub fn persist_state(state: std.sync.Shared<std.sync.Mutex<Backend>>) -> Result<(), ApiError> needs { std.sys.Fs } {
+    persist_backend(snapshot_backend(state))
+}
+
+pub fn new_id(mut b: Backend, now_ns: u64) -> str {
+    b.idSeq = b.idSeq + 1
+    let seq: u64 = b.idSeq
+    let letter_byte: u8 = (97u8 + (seq % 26).to_u8())
+    let hex = hex_u64(now_ns)
+    let lb: std.bytes.Bytes = std.bytes.Bytes.new()
+    lb.push_byte(letter_byte)
+    let l = lb.to_str() catch { _ => "a" }
+    "$l$hex-$seq"
+}
+
+pub fn hex_u64(n0: u64) -> str {
+    let n_start: u64 = n0
+    if n_start == 0 { return "0" }
+    let digits: [u8] = "0123456789abcdef"
+    let rev: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop (n: u64 = n_start) {
+        if n == 0 { break }
+        rev.push_byte(digits[n % 16])
+        continue(n / 16)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = rev.len()
+    loop (i: u64 = i) {
+        if i == 0 { break }
+        let idx: u64 = i - 1
+        out.push_byte(rev.byte(idx))
+        continue(idx)
+    }
+    out.to_str() catch { _ => "0" }
+}
+
+pub fn empty_doc() -> Document {
+    Document {
+        id: "", name: "", path: .None, text: "", savedText: "",
+        revision: 0, savedRevision: 0, diskVersion: .None, owner: "main",
+    }
+}
+
+// Pure in-memory update mirroring store.UpdateLocked.
+pub fn update_locked(mut b: Backend, d: Document, window: str) -> Result<(), ApiError> {
+    if d.text.len() > MAX_WRITE_BYTES {
+        return err_result(ApiError.new("too_large", "Document exceeds 100 MB"))
+    }
+    let win = window_or_main(window)
+    let _i: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= b.session.documents.len() { break }
+        match b.session.documents.get_cloned(i) {
+            .Some(old) => {
+                if old.id == d.id {
+                    if old.owner != win {
+                        return err_result(ApiError.new("owner", "Document belongs to another window"))
+                    }
+                    if old.revision > d.revision { return .Ok(()) }
+                    let nd = Document {
+                        id: d.id.clone(), name: d.name.clone(), path: old.path.clone(),
+                        text: d.text.clone(), savedText: old.savedText.clone(),
+                        revision: d.revision, savedRevision: old.savedRevision,
+                        diskVersion: old.diskVersion.clone(), owner: win.clone(),
+                    }
+                    b.session.documents.replace(i, move nd) catch { _ => old.clone() }
+                    return .Ok(())
+                }
+            }
+            .None => {}
+        }
+        continue(i + 1)
+    }
+    match d.path.clone() {
+        .Some(_) => err_result(ApiError.new("unauthorized", "Open the document before editing")),
+        .None => {
+            let nd = Document {
+                id: d.id.clone(), name: d.name.clone(), path: .None,
+                text: d.text.clone(), savedText: d.savedText.clone(),
+                revision: d.revision, savedRevision: d.savedRevision,
+                diskVersion: d.diskVersion.clone(), owner: win.clone(),
+            }
+            b.session.documents.push(move nd)
+            .Ok(())
+        }
+    }
+}
+
+pub fn owned_doc(b: Backend, id: str, window: str) -> Result<Document, ApiError> {
+    let win = window_or_main(window)
+    for d in b.session.documents.clone() {
+        if d.id == id {
+            if d.owner != win {
+                return err_result(ApiError.new("owner", "Document belongs to another window"))
+            }
+            return .Ok(d.clone())
+        }
+    }
+    err_result(ApiError.new("missing", "Document no longer exists"))
+}
+
+pub fn doc_open(state: std.sync.Shared<std.sync.Mutex<Backend>>, path: str, window: str, now_ns: u64) -> Result<Option<Document>, ApiError> needs { std.sys.Fs } {
+    let win = window_or_main(window.clone())
+    let cp = authorized_cp(state, path.clone())
+    match cp {
+        .Ok(cpath) => {
+            let existing: Option<Document> = std.sync.Shared.with_mutex(state, { b =>
+                for d in b.session.documents.clone() {
+                    match d.path.clone() {
+                        .Some(p) => {
+                            if p == cpath {
+                                if d.owner != win { return .Some(empty_doc()) }
+                                return .Some(d.clone())
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None
+            })
+            match existing {
+                .Some(d) => {
+                    if d.id.is_empty() { .Ok(.None) } else { .Ok(.Some(d)) }
+                }
+                .None => {
+                    let txt = read_file_safe(cpath.clone())
+                    match txt {
+                        .Ok(text) => {
+                            let v = version_of(text.clone())
+                            let outcome: Option<Document> = std.sync.Shared.with_mutex(state, { mut b =>
+                                for d in b.session.documents.clone() {
+                                    match d.path.clone() {
+                                        .Some(p) => {
+                                            if p == cpath {
+                                                if d.owner != win { return .Some(empty_doc()) }
+                                                return .Some(d.clone())
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                                let nid = new_id(mut b, now_ns)
+                                let doc = Document {
+                                    id: nid.clone(), name: base_name(cpath.clone()), path: .Some(cpath.clone()),
+                                    text: text.clone(), savedText: text.clone(),
+                                    revision: 0, savedRevision: 0, diskVersion: .Some(v.clone()), owner: win.clone(),
+                                }
+                                b.session.documents.push(doc.clone())
+                                .Some(doc)
+                            })
+                            schedule_persist(state)
+                            match outcome {
+                                .Some(d) => if d.id.is_empty() { .Ok(.None) } else { .Ok(.Some(d)) },
+                                .None => .Ok(.None),
+                            }
+                        }
+                        .Err(e) => .Err(e),
+                    }
+                }
+            }
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn doc_sync(state: std.sync.Shared<std.sync.Mutex<Backend>>, docs: Vec<Document>, window: str) -> Result<(), ApiError> {
+    let win = window_or_main(window.clone())
+    let _i: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= docs.len() { break }
+        match docs.get_cloned(i) {
+            .Some(d) => {
+                let r = std.sync.Shared.with_mutex(state, { mut b => update_locked(mut b, d.clone(), win.clone()) })
+                match r {
+                    .Err(e) => return .Err(e),
+                    .Ok(_) => {}
+                }
+            }
+            .None => {}
+        }
+        continue(i + 1)
+    }
+    schedule_persist(state)
+    .Ok(())
+}
+
+pub fn doc_save(state: std.sync.Shared<std.sync.Mutex<Backend>>, doc: Document, destination: Option<str>, force: bool, window: str, now_ns: u64) -> Result<Document, ApiError> needs { std.sys.Fs, std.sys.Clock } {
+    let win = window_or_main(window.clone())
+    let upd = std.sync.Shared.with_mutex(state, { mut b => update_locked(mut b, doc.clone(), win.clone()) })
+    match upd {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {}
+    }
+    let owned_r = std.sync.Shared.with_mutex(state, { b => owned_doc(b.clone(), doc.id.clone(), win.clone()) })
+    let owned = match owned_r {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    let target_raw: str = match destination.clone() {
+        .Some(t) => if t.is_empty() { match owned.path.clone() { .Some(p) => p, .None => return err_result(ApiError.new("needs_path", "Choose a save location")) } } else { t },
+        .None => match owned.path.clone() { .Some(p) => p, .None => return err_result(ApiError.new("needs_path", "Choose a save location")) },
+    }
+    let ctarget = match authorized_cp(state, target_raw.clone()) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let clash = std.sync.Shared.with_mutex(state, { b =>
+        let hit: bool = false
+        for d in b.session.documents.clone() {
+            match d.path.clone() {
+                .Some(p) => if d.id != owned.id && p == ctarget { hit = true },
+                .None => {}
+            }
+        }
+        hit
+    })
+    if clash { return err_result(ApiError.new("already_open", "Destination is already open in another tab")) }
+    let exists = std.sys.Fs.exists(ctarget.clone()) catch { _ => false }
+    let current: Option<str> = .None
+    if exists {
+        match read_file_safe(ctarget.clone()) {
+            .Ok(txt) => current = .Some(version_of(txt)),
+            .Err(e) => return .Err(e),
+        }
+    }
+    let same_target: bool = match owned.path.clone() { .Some(p) => p == ctarget, .None => false }
+    let changed: bool = match current.clone() {
+        .None => true,
+        .Some(_) => match owned.diskVersion.clone() { .None => true, .Some(dv) => current != .Some(dv) },
+    }
+    if !force && same_target && changed {
+        return err_result(ApiError.new("conflict", "File changed outside Littera"))
+    }
+    std.sync.Shared.with_mutex(state, { mut b =>
+        mark_self_write(mut b, ctarget.clone(), now_ns)
+    })
+    let wr = atomic_write_text(ctarget.clone(), owned.text.clone())
+    match wr {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {}
+    }
+    let committed = std.sync.Shared.with_mutex(state, { mut b =>
+        let base_doc = owned.clone()
+        let v = version_of(base_doc.text.clone())
+        let nd = Document {
+            id: base_doc.id.clone(), name: base_name(ctarget.clone()), path: .Some(ctarget.clone()),
+            text: base_doc.text.clone(), savedText: base_doc.text.clone(),
+            revision: base_doc.revision, savedRevision: base_doc.revision,
+            diskVersion: .Some(v), owner: win.clone(),
+        }
+        let _i: u64 = 0
+        loop (i: u64 = 0) {
+            if i >= b.session.documents.len() { break }
+            match b.session.documents.get_cloned(i) {
+                .Some(old) => {
+                    if old.id == nd.id {
+                        let keep = nd.clone()
+                        let ret_doc = nd.clone()
+                        b.session.documents.replace(i, move nd) catch { _ => keep }
+                        return ret_doc
+                    }
+                }
+                .None => {}
+            }
+            continue(i + 1)
+        }
+        nd.clone()
+    })
+    flush_persist(state)
+    .Ok(committed)
+}
+
+pub fn doc_read(state: std.sync.Shared<std.sync.Mutex<Backend>>, id: str, window: str) -> Result<Document, ApiError> needs { std.sys.Fs } {
+    let win = window_or_main(window.clone())
+    let owned_r = std.sync.Shared.with_mutex(state, { b => owned_doc(b.clone(), id.clone(), win.clone()) })
+    let owned = match owned_r {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    let p = match owned.path.clone() {
+        .Some(x) => x,
+        .None => return err_result(ApiError.new("needs_path", "Document has no file")),
+    }
+    let cp = match authorized_cp(state, p.clone()) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    let txt = match read_file_safe(cp.clone()) { .Ok(t) => t, .Err(e) => return .Err(e) }
+    let v = version_of(txt.clone())
+    .Ok(Document {
+        id: owned.id.clone(), name: owned.name.clone(), path: owned.path.clone(),
+        text: txt.clone(), savedText: txt.clone(), revision: owned.revision,
+        savedRevision: owned.savedRevision, diskVersion: .Some(v), owner: owned.owner.clone(),
+    })
+}
+
+pub fn doc_accept_reload(state: std.sync.Shared<std.sync.Mutex<Backend>>, id: str, window: str) -> Result<Document, ApiError> needs { std.sys.Fs } {
+    let win = window_or_main(window.clone())
+    let owned_r = std.sync.Shared.with_mutex(state, { b => owned_doc(b.clone(), id.clone(), win.clone()) })
+    let owned = match owned_r {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    let p = match owned.path.clone() {
+        .Some(x) => x,
+        .None => return err_result(ApiError.new("needs_path", "Document has no file")),
+    }
+    let cp = match authorized_cp(state, p.clone()) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    let txt = match read_file_safe(cp.clone()) { .Ok(t) => t, .Err(e) => return .Err(e) }
+    let committed: Result<Document, ApiError> = std.sync.Shared.with_mutex(state, { mut b =>
+        match owned_doc(b.clone(), id.clone(), win.clone()) {
+            .Ok(cur) => {
+                let v = version_of(txt.clone())
+                let rev: u64 = cur.revision.saturating_add(1)
+                let nd = Document {
+                    id: cur.id.clone(), name: cur.name.clone(), path: cur.path.clone(),
+                    text: txt.clone(), savedText: txt.clone(), revision: rev, savedRevision: rev,
+                    diskVersion: .Some(v), owner: win.clone(),
+                }
+                let _i: u64 = 0
+                loop (i: u64 = 0) {
+                    if i >= b.session.documents.len() { break }
+                    match b.session.documents.get_cloned(i) {
+                        .Some(old) => {
+                            if old.id == nd.id {
+                                let keep = nd.clone()
+                                let ret_doc = nd.clone()
+                                b.session.documents.replace(i, move nd) catch { _ => keep }
+                                return .Ok(ret_doc)
+                            }
+                        }
+                        .None => {}
+                    }
+                    continue(i + 1)
+                }
+                .Ok(nd.clone())
+            }
+            .Err(e) => .Err(e)
+        }
+    })
+    match committed {
+        .Ok(doc) => {
+            schedule_persist(state)
+            .Ok(doc)
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+fn cur_fallback() -> Document {
+    empty_doc()
+}
+
+pub fn doc_forget(state: std.sync.Shared<std.sync.Mutex<Backend>>, id: str, window: str) -> Result<(), ApiError> needs { std.sys.Fs } {
+    let win = window_or_main(window.clone())
+    let r: Result<(), ApiError> = std.sync.Shared.with_mutex(state, { mut b =>
+        let mut_check: Result<(), ApiError> = {
+            let found: bool = false
+            let bad_owner: bool = false
+            for d in b.session.documents.clone() {
+                if d.id == id {
+                    found = true
+                    if d.owner != win { bad_owner = true }
+                }
+            }
+            if bad_owner { .Err(ApiError.new("owner", "Document belongs to another window")) }
+            else if !found { .Err(ApiError.new("missing", "Document no longer exists")) }
+            else { .Ok(()) }
+        }
+        match mut_check {
+            .Err(e) => .Err(e.clone()),
+            .Ok(_) => {
+                let kept: Vec<Document> = []
+                for d in b.session.documents.clone() {
+                    if d.id != id { kept.push(d.clone()) }
+                }
+                b.session.documents = kept
+                .Ok(())
+            }
+        }
+    })
+    match r {
+        .Err(e) => .Err(e.clone()),
+        .Ok(_) => { schedule_persist(state); .Ok(()) },
+    }
+}
+
+pub fn doc_migrate(state: std.sync.Shared<std.sync.Mutex<Backend>>, docs: Vec<Document>, window: str) -> Result<bool, ApiError> needs { std.sys.Fs } {
+    let win = window_or_main(window.clone())
+    let resolved: Vec<(Document, Option<str>)> = []
+    for d0 in docs.clone() {
+        let d = Document {
+            id: d0.id.clone(), name: d0.name.clone(), path: d0.path.clone(), text: d0.text.clone(),
+            savedText: d0.savedText.clone(), revision: d0.revision, savedRevision: d0.savedRevision,
+            diskVersion: d0.diskVersion.clone(), owner: win.clone(),
+        }
+        match d.path.clone() {
+            .Some(p) => {
+                match authorized_cp(state, p.clone()) {
+                    .Ok(cp) => resolved.push((d, .Some(cp))),
+                    .Err(_) => {
+                        let d2 = Document {
+                            id: d.id.clone(), name: d.name.clone(), path: .None, text: d.text.clone(),
+                            savedText: "", revision: d.revision, savedRevision: d.savedRevision,
+                            diskVersion: d.diskVersion.clone(), owner: win.clone(),
+                        }
+                        resolved.push((d2, .None))
+                    }
+                }
+            }
+            .None => resolved.push((d, .None)),
+        }
+    }
+    let did = std.sync.Shared.with_mutex(state, { mut b =>
+        if !b.session.documents.is_empty() { return false }
+        for (d, cp) in resolved.clone() {
+            let nd = d.clone()
+            match cp.clone() {
+                .Some(c) => nd.path = .Some(c),
+                .None => {}
+            }
+            b.session.documents.push(move nd)
+        }
+        true
+    })
+    if did {
+        schedule_persist(state)
+    }
+    .Ok(did)
+}
+
+pub struct WindowStateArgs {
+    pub activeId: str,
+    pub workspace: Option<str>,
+    pub workspaces: Option<Vec<str>>,
+    pub window: str,
+    pub themeId: Option<str>,
+    pub language: Option<str>,
+    pub openTabs: Option<Vec<str>>,
+    pub paneState: Option<PaneState>,
+    pub writingGoal: Option<i64>,
+}
+
+pub fn window_state(state: std.sync.Shared<std.sync.Mutex<Backend>>, args: WindowStateArgs) -> Result<(), ApiError> needs { std.sys.Fs } {
+    let win = window_or_main(args.window.clone())
+    match args.workspace.clone() {
+        .Some(ws) => {
+            if !ws.is_empty() {
+                match authorized_cp(state, ws.clone()) {
+                    .Err(e) => return .Err(e),
+                    .Ok(_) => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    match args.workspaces.clone() {
+        .Some(list) => {
+            for ws in list {
+                if !ws.is_empty() {
+                    match authorized_cp(state, ws.clone()) {
+                        .Err(e) => return .Err(e),
+                        .Ok(_) => {}
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    std.sync.Shared.with_mutex(state, { mut b =>
+        b.session.activeByWindow.insert(win.clone(), args.activeId.clone())
+        match args.workspace.clone() {
+            .Some(ws) => {
+                if ws.is_empty() {
+                    b.session.workspaceByWindow.remove(win.clone())
+                } else {
+                    b.session.workspaceByWindow.insert(win.clone(), ws.clone())
+                }
+            }
+            .None => {}
+        }
+        match args.workspaces.clone() {
+            .Some(list) => {
+                b.session.workspacesByWindow.insert(win.clone(), list.clone())
+                if list.is_empty() && args.workspace.is_none() {
+                    b.session.workspaceByWindow.remove(win.clone())
+                }
+            }
+            .None => {}
+        }
+        match args.themeId.clone() {
+            .Some(v) => b.session.themeId = v,
+            .None => {}
+        }
+        match args.language.clone() {
+            .Some(v) => b.session.language = v,
+            .None => {}
+        }
+        match args.openTabs.clone() {
+            .Some(list) => { b.session.openTabs.insert(win.clone(), list) }
+            .None => {}
+        }
+        match args.paneState.clone() {
+            .Some(ps) => { b.session.paneState.insert(win.clone(), ps) }
+            .None => {}
+        }
+        match args.writingGoal {
+            .Some(g) => {
+                if g > 0 { b.session.writingGoal = g }
+            }
+            .None => {}
+        }
+    })
+    schedule_persist(state)
+    .Ok(())
+}
+
+pub fn window_close(state: std.sync.Shared<std.sync.Mutex<Backend>>, window: str) -> Result<(), ApiError> needs { std.sys.Fs } {
+    let win = window_or_main(window.clone())
+    std.sync.Shared.with_mutex(state, { mut b =>
+        let owners: Set<str> = Set.new()
+        for d in b.session.documents.clone() {
+            owners.insert(d.owner.clone())
+        }
+        if owners.len() > 1 {
+            let kept: Vec<Document> = []
+            for d in b.session.documents.clone() {
+                if d.owner != win { kept.push(d.clone()) }
+            }
+            b.session.documents = kept
+            b.session.activeByWindow.remove(win.clone())
+            b.session.workspaceByWindow.remove(win.clone())
+            b.session.workspacesByWindow.remove(win.clone())
+            b.session.openTabs.remove(win.clone())
+            b.session.paneState.remove(win.clone())
+        }
+        let watches: Vec<(str, str)> = []
+        for (p, w) in b.watchRoots.clone() {
+            if w != win { watches.push((p.clone(), w.clone())) }
+        }
+        b.watchRoots = watches
+    })
+    schedule_persist(state)
+    .Ok(())
+}
+
+// ---- fs ops ----
+
+pub fn str_cmp(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n: u64 = if ab.len < bb.len { ab.len } else { bb.len }
+    let _i: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+        continue(i + 1)
+    }
+    if ab.len < bb.len { .Less } else if ab.len > bb.len { .Greater } else { .Equal }
+}
+
+fn is_ignored_dir(name: str) -> bool {
+    name.starts_with(".") || name == "node_modules" || name == "target" || name == "dist"
+}
+
+fn allowed_ext(p: str) -> bool {
+    let l = std.text.lower(p)
+    for e in [".typ", ".md", ".markdown", ".mdown", ".mkdn", ".mdwn", ".mdtxt", ".mdtext", ".txt", ".bib", ".csl", ".json", ".yaml", ".yml", ".toml", ".tex", ".mmd", ".csv", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"] {
+        if l.ends_with(e) { return true }
+    }
+    false
+}
+
+pub fn entry_for(display: str, full: str) -> FileEntry needs { std.sys.Fs } {
+    let name = base_name(full.clone())
+    let ext_raw = extension_of(full.clone())
+    let ext: Option<str> = if ext_raw.is_empty() { .None } else { .Some(std.text.lower(slice_str(ext_raw.clone(), 1, ext_raw.len()))) }
+    let info = std.sys.Fs.stat(full.clone()) catch { _ => return FileEntry { name, path: display.clone(), isDir: false, is_dir: false, extension: ext, size: 0, modified: .None } }
+    let is_dir: bool = info.kind == .Dir
+    let ms: u64 = if info.modified.ns > 0 { (info.modified.ns / 1_000_000).to_u64() } else { 0 }
+    FileEntry {
+        name, path: display.clone(), isDir: is_dir, is_dir, extension: ext,
+        size: info.len, modified: .Some(ms),
+    }
+}
+
+pub fn list_workspace_at(root: str) -> Result<Vec<FileEntry>, ApiError> needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(root.clone()) catch { _ => return err_result(ApiError.new("invalid_path", "Folder does not exist")) }
+    if info.kind != .Dir {
+        return err_result(ApiError.new("invalid_path", "Folder does not exist"))
+    }
+    let entries = std.sys.Fs.list(root.clone()) catch { e => return err_result(ApiError.io(io_message(e))) }
+    let out: Vec<FileEntry> = []
+    for ent in entries {
+        let name = ent.name.clone()
+        if is_ignored_dir(name.clone()) { continue }
+        if ent.kind == .Symlink { continue }
+        let full = std.path.join(root.clone(), name.clone())
+        if ent.kind != .Dir && !allowed_ext(full.clone()) { continue }
+        out.push(entry_for(full.clone(), full.clone()))
+    }
+    out.sort_by({ a, b => str_cmp(a.path.clone(), b.path.clone()) })
+    .Ok(out)
+}
+
+pub fn open_workspace(state: std.sync.Shared<std.sync.Mutex<Backend>>, path: str, window: str) -> Result<Vec<FileEntry>, ApiError> needs { std.sys.Fs } {
+    let v = validate_path(path.clone())
+    match v {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {}
+    }
+    let cp = match canonical(path.clone()) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    let info = std.sys.Fs.stat(cp.clone()) catch { _ => return err_result(ApiError.new("invalid_path", "Workspace folder does not exist")) }
+    if info.kind != .Dir {
+        return err_result(ApiError.new("invalid_path", "Workspace folder does not exist"))
+    }
+    std.sync.Shared.with_mutex(state, { mut b =>
+        b.roots.insert(cp.clone())
+        b.files.insert(cp.clone())
+    })
+    let entries = match list_workspace_at(cp.clone()) { .Ok(es) => es, .Err(e) => return .Err(e) }
+    let win = window_or_main(window.clone())
+    std.sync.Shared.with_mutex(state, { mut b =>
+        b.session.workspaceByWindow.insert(win.clone(), cp.clone())
+        let existing = b.session.workspacesByWindow.get_cloned(win.clone()) ?? []
+        let found: bool = false
+        for w in existing.clone() {
+            if w == cp { found = true }
+        }
+        if !found {
+            let list = existing.clone()
+            list.push(cp.clone())
+            b.session.workspacesByWindow.insert(win.clone(), list)
+        }
+    })
+    schedule_persist(state)
+    .Ok(entries)
+}
+
+pub fn workspace_close(state: std.sync.Shared<std.sync.Mutex<Backend>>, path: str, window: str) -> Result<(), ApiError> needs { std.sys.Fs } {
+    let win = window_or_main(window.clone())
+    let cp = match canonical(path.clone()) { .Ok(c) => c, .Err(_) => std.path.normalize(path.clone()) }
+    std.sync.Shared.with_mutex(state, { mut b =>
+        let list = b.session.workspacesByWindow.get_cloned(win.clone()) ?? []
+        let kept: Vec<str> = []
+        for w in list {
+            if w != cp && w != path { kept.push(w.clone()) }
+        }
+        b.session.workspacesByWindow.insert(win.clone(), kept.clone())
+        if !kept.is_empty() {
+            let first = kept.get_cloned(0)
+            match first {
+                .Some(f) => { b.session.workspaceByWindow.insert(win.clone(), f) }
+                .None => {}
+            }
+        } else {
+            b.session.workspaceByWindow.remove(win.clone())
+        }
+        let referenced: bool = false
+        let wl_keys: Vec<str> = []
+        for k in b.session.workspacesByWindow.keys_view() {
+            wl_keys.push(k.clone())
+        }
+        for k in wl_keys.clone() {
+            match b.session.workspacesByWindow.get_cloned(k) {
+                .Some(l2) => {
+                    for w in l2 {
+                        if w == cp || w == path { referenced = true }
+                    }
+                }
+                .None => {}
+            }
+        }
+        let ws_keys2: Vec<str> = []
+        for k in b.session.workspaceByWindow.keys_view() {
+            ws_keys2.push(k.clone())
+        }
+        for k in ws_keys2.clone() {
+            match b.session.workspaceByWindow.get_view(k) {
+                .Some(w) => {
+                    if w == cp || w == path { referenced = true }
+                }
+                .None => {}
+            }
+        }
+        if !referenced {
+            b.roots.remove(cp.clone())
+            b.files.remove(cp.clone())
+        }
+        let watches: Vec<(str, str)> = []
+        for (p, w) in b.watchRoots.clone() {
+            if !(p == cp && w == win) { watches.push((p.clone(), w.clone())) }
+        }
+        b.watchRoots = watches
+    })
+    schedule_persist(state)
+    .Ok(())
+}
+
+pub fn fs_read(state: std.sync.Shared<std.sync.Mutex<Backend>>, path: str) -> Result<str, ApiError> needs { std.sys.Fs } {
+    let cp = match authorized_cp(state, path.clone()) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    read_file_safe(cp)
+}
+
+pub fn fs_write(state: std.sync.Shared<std.sync.Mutex<Backend>>, path: str, content: str, expected: Option<str>, now_ns: u64) -> Result<WriteOutcome, ApiError> needs { std.sys.Fs } {
+    let v = validate_path(path.clone())
+    match v {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {}
+    }
+    if content.len() > MAX_WRITE_BYTES {
+        return err_result(ApiError.new("too_large", "Content exceeds the 100 MB size limit"))
+    }
+    let cp: str = match authorized_cp(state, path.clone()) {
+        .Ok(c) => c,
+        .Err(_) => {
+            let parent = parent_of(path.clone())
+            match authorized_cp(state, parent.clone()) {
+                .Err(_) => return err_result(ApiError.new("unauthorized", "Choose this file or folder in the file dialog first")),
+                .Ok(_) => {}
+            }
+            let c = match canonical(path.clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+            std.sync.Shared.with_mutex(state, { mut b =>
+                b.files.insert(c.clone())
+            })
+            c
+        }
+    }
+    match expected.clone() {
+        .Some(exp) => {
+            let exists = std.sys.Fs.exists(cp.clone()) catch { _ => false }
+            if exists {
+                match read_file_safe(cp.clone()) {
+                    .Ok(cur) => {
+                        if cur != exp && cur != content {
+                            return .Ok(WriteOutcome { conflict: true, current: .Some(cur) })
+                        }
+                    }
+                    .Err(e) => return .Err(e),
+                }
+            }
+        }
+        .None => {}
+    }
+    std.sync.Shared.with_mutex(state, { mut b =>
+        mark_self_write(mut b, cp.clone(), now_ns)
+    })
+    let wr = atomic_write_text(cp.clone(), content.clone())
+    match wr {
+        .Ok(_) => .Ok(WriteOutcome { conflict: false, current: .None }),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn fs_create(state: std.sync.Shared<std.sync.Mutex<Backend>>, path: str, is_dir_flag: bool, now_ns: u64) -> Result<(), ApiError> needs { std.sys.Fs } {
+    let v = validate_path(path.clone())
+    match v {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {}
+    }
+    let parent = parent_of(path.clone())
+    let cparent = match authorized_cp(state, parent.clone()) {
+        .Ok(c) => c,
+        .Err(_) => return err_result(ApiError.new("unauthorized", "Choose this file or folder in the file dialog first")),
+    }
+    let target = std.path.join(cparent.clone(), base_name(path.clone()))
+    let exists = std.sys.Fs.exists(target.clone()) catch { _ => false }
+    if exists {
+        return err_result(ApiError.new("exists", "Already exists"))
+    }
+    std.sync.Shared.with_mutex(state, { mut b =>
+        mark_self_write(mut b, target.clone(), now_ns)
+    })
+    if is_dir_flag {
+        let _r = std.sys.Fs.create_dir_mode(target.clone(), 493) catch { _ => return err_result(ApiError.new("io", "mkdir failed: $target")) }
+    } else {
+        let fd = std.sys.Fs.open(target.clone(), .CreateNew) catch { _ => return err_result(ApiError.new("exists", "Already exists")) }
+        std.sys.Fs.close(move fd) catch { _ => () }
+    }
+    std.sync.Shared.with_mutex(state, { mut b =>
+        b.files.insert(target.clone())
+    })
+    .Ok(())
+}
+
+pub fn fs_delete(state: std.sync.Shared<std.sync.Mutex<Backend>>, path: str, now_ns: u64) -> Result<(), ApiError> needs { std.sys.Fs, LocalEnv } {
+    let cp = match authorized_cp(state, path.clone()) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    let busy = std.sync.Shared.with_mutex(state, { b =>
+        for d in b.session.documents.clone() {
+            match d.path.clone() {
+                .Some(p) => {
+                    if p == cp || is_within_base(cp.clone(), p.clone()) { return true }
+                }
+                .None => {}
+            }
+        }
+        false
+    })
+    if busy {
+        return err_result(ApiError.new("busy", "Close documents in this file or folder before deleting it"))
+    }
+    std.sync.Shared.with_mutex(state, { mut b =>
+        mark_self_write(mut b, cp.clone(), now_ns)
+    })
+    move_to_trash(cp.clone())
+}
+
+pub fn move_to_trash(p: str) -> Result<(), ApiError> needs { std.sys.Fs, LocalEnv } {
+    let home = LocalEnv.var("HOME") ?? ""
+    if home.is_empty() {
+        return err_result(ApiError.new("trash", "Cannot locate home directory for trash"))
+    }
+    let trash_files: str = if std.os.macos() { "$home/.Trash" } else { "$home/.local/share/Trash/files" }
+    let trash_info: str = if std.os.macos() { "" } else { "$home/.local/share/Trash/info" }
+    let write_info: bool = !std.os.macos()
+    let _r1 = std.sys.Fs.make_dir_all(trash_files.clone()) catch { e => return err_result(ApiError.new("trash", io_message(e))) }
+    if write_info {
+        let _r2 = std.sys.Fs.make_dir_all(trash_info.clone()) catch { _ => () }
+    }
+    let base = base_name(p.clone())
+    let _mut_name: str = base.clone()
+    let name = base.clone()
+    let dst0 = std.path.join(trash_files.clone(), name.clone())
+    let dst = dst0
+    let n: u64 = 1
+    loop (n: u64 = n) {
+        let ex = std.sys.Fs.exists(dst.clone()) catch { _ => false }
+        if !ex { break }
+        name = "$base.$n"
+        dst = std.path.join(trash_files.clone(), name.clone())
+        continue(n + 1)
+    }
+    let renamed = try_rename(p.clone(), dst.clone())
+    match renamed {
+        .Ok(_) => {}
+        .Err(_) => {
+            let cr = copy_entry(p.clone(), dst.clone())
+            match cr {
+                .Err(e) => {
+                    std.sys.Fs.remove_tree(dst.clone()) catch { _ => () }
+                    return .Err(e)
+                }
+                .Ok(_) => {
+                    let rr = try_remove_tree(p.clone())
+                    match rr {
+                        .Err(e) => {
+                            std.sys.Fs.remove_tree(dst.clone()) catch { _ => () }
+                            return .Err(e)
+                        }
+                        .Ok(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    if write_info {
+        let info_path = std.path.join(trash_info.clone(), "$name.trashinfo")
+        let escaped = escape_trash_path(p.clone())
+        let content = "[Trash Info]\nPath=$escaped\nDeletionDate=\n"
+        let _wr = std.sys.Fs.write(info_path.clone(), std.bytes.of_str(content)) catch { _ => () }
+    }
+    .Ok(())
+}
+
+fn escape_trash_path(p: str) -> str {
+    let out = ""
+    for seg in p.split("/") {
+        if !out.is_empty() { out.push("/") }
+        out.push(percent_escape_seg(seg.clone()))
+    }
+    out
+}
+
+fn percent_escape_seg(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for idx in 0..b.len {
+        let c: u8 = b[idx]
+        let safe: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+            || c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8
+        if safe {
+            out.push_byte(c)
+        } else {
+            let h = hex_of([c])
+            out.push_byte(37u8)
+            out.push_str(h)
+        }
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+pub fn copy_entry(src: str, dst: str) -> Result<(), ApiError> needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(src.clone()) catch { e => return err_result(ApiError.io(io_message(e))) }
+    if info.kind == .Dir {
+        let _r = std.sys.Fs.make_dir_all(dst.clone()) catch { e => return err_result(ApiError.io(io_message(e))) }
+        let entries = std.sys.Fs.list(src.clone()) catch { e => return err_result(ApiError.io(io_message(e))) }
+        for ent in entries {
+            let cr = copy_entry(std.path.join(src.clone(), ent.name.clone()), std.path.join(dst.clone(), ent.name.clone()))
+            match cr {
+                .Err(e) => return .Err(e),
+                .Ok(_) => {}
+            }
+        }
+        return .Ok(())
+    }
+    if info.kind == .Symlink {
+        let target = std.sys.Fs.read_link(src.clone()) catch { e => return err_result(ApiError.io(io_message(e))) }
+        let _r = std.sys.Fs.symlink(target.clone(), dst.clone()) catch { e => return err_result(ApiError.io(io_message(e))) }
+        return .Ok(())
+    }
+    let bytes = std.sys.Fs.read(src.clone()) catch { e => return err_result(ApiError.io(io_message(e))) }
+    atomic_write_bytes(dst.clone(), bytes)
+}
+
+pub fn remap_path(old: str, newp: str, p: str) -> Option<str> {
+    if p == old { return .Some(newp.clone()) }
+    if is_within_base(old.clone(), p.clone()) {
+        let rel = std.path.relative(old.clone(), p.clone())
+        return .Some(std.path.join(newp.clone(), rel))
+    }
+    .None
+}
+
+pub fn rel_suffix(base: str, target: str) -> str {
+    let rel = std.path.relative(base.clone(), target.clone())
+    rel
+}
+
+pub fn fs_rename(state: std.sync.Shared<std.sync.Mutex<Backend>>, old_path: str, new_path: str, now_ns: u64) -> Result<(), ApiError> needs { std.sys.Fs } {
+    let v1 = validate_path(old_path.clone())
+    match v1 { .Err(e) => return .Err(e), .Ok(_) => {} }
+    let v2 = validate_path(new_path.clone())
+    match v2 { .Err(e) => return .Err(e), .Ok(_) => {} }
+    let from = match authorized_cp(state, old_path.clone()) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    let new_parent = parent_of(new_path.clone())
+    let c_new_parent = match authorized_cp(state, new_parent.clone()) {
+        .Ok(c) => c,
+        .Err(_) => return err_result(ApiError.new("unauthorized", "Choose destination folder first")),
+    }
+    let to = std.path.join(c_new_parent.clone(), base_name(new_path.clone()))
+    let exists = std.sys.Fs.exists(to.clone()) catch { _ => false }
+    if exists {
+        return err_result(ApiError.new("exists", "Destination already exists"))
+    }
+    std.sync.Shared.with_mutex(state, { mut b =>
+        mark_self_write(mut b, from.clone(), now_ns)
+        mark_self_write(mut b, to.clone(), now_ns)
+    })
+    let renamed = try_rename(from.clone(), to.clone())
+    match renamed {
+        .Ok(_) => {}
+        .Err(orig) => {
+            let cr = copy_entry(from.clone(), to.clone())
+            match cr {
+                .Err(_) => {
+                    std.sys.Fs.remove_tree(to.clone()) catch { _ => () }
+                    return .Err(orig.clone())
+                }
+                .Ok(_) => {
+                    let rr = try_remove_tree(from.clone())
+                    match rr {
+                        .Err(e) => {
+                            std.sys.Fs.remove_tree(to.clone()) catch { _ => () }
+                            return .Err(e)
+                        }
+                        .Ok(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    std.sync.Shared.with_mutex(state, { mut b =>
+        let new_files: Set<str> = Set.new()
+        for f in b.files.items_view() {
+            match remap_path(from.clone(), to.clone(), f.clone()) {
+                .Some(nf) => { new_files.insert(nf) }
+                .None => { new_files.insert(f.clone()) }
+            }
+        }
+        b.files = new_files
+        let new_roots: Set<str> = Set.new()
+        for r in b.roots.items_view() {
+            match remap_path(from.clone(), to.clone(), r.clone()) {
+                .Some(nr) => { new_roots.insert(nr) }
+                .None => { new_roots.insert(r.clone()) }
+            }
+        }
+        b.roots = new_roots
+        let _i: u64 = 0
+        loop (i: u64 = 0) {
+            if i >= b.session.documents.len() { break }
+            match b.session.documents.get_cloned(i) {
+                .Some(d) => {
+                    match d.path.clone() {
+                        .Some(p) => {
+                            match remap_path(from.clone(), to.clone(), p.clone()) {
+                                .Some(np) => {
+                                    let nd = Document {
+                                        id: d.id.clone(), name: base_name(np.clone()), path: .Some(np.clone()),
+                                        text: d.text.clone(), savedText: d.savedText.clone(), revision: d.revision,
+                                        savedRevision: d.savedRevision, diskVersion: d.diskVersion.clone(), owner: d.owner.clone(),
+                                    }
+                                    let keep = nd.clone()
+                                    b.session.documents.replace(i, move nd) catch { _ => keep }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            continue(i + 1)
+        }
+        let target_keys: Vec<str> = []
+        for k in b.session.fileTargets.keys_view() {
+            target_keys.push(k.clone())
+        }
+        for k in target_keys.clone() {
+            match remap_path(from.clone(), to.clone(), k.clone()) {
+                .Some(nk) => {
+                    match b.session.fileTargets.get_cloned(k.clone()) {
+                        .Some(v) => {
+                            b.session.fileTargets.remove(k.clone())
+                            b.session.fileTargets.insert(nk, v)
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        let watches: Vec<(str, str)> = []
+        for (p, w) in b.watchRoots.clone() {
+            match remap_path(from.clone(), to.clone(), p.clone()) {
+                .Some(np) => watches.push((np, w.clone())),
+                .None => watches.push((p.clone(), w.clone())),
+            }
+        }
+        b.watchRoots = watches
+    })
+    schedule_persist(state)
+    .Ok(())
+}
+
+pub fn fs_info(state: std.sync.Shared<std.sync.Mutex<Backend>>, path: str) -> Result<FileEntry, ApiError> needs { std.sys.Fs } {
+    let cp = match authorized_cp(state, path.clone()) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    .Ok(entry_for(path.clone(), cp))
+}
+
+pub fn fs_exists(state: std.sync.Shared<std.sync.Mutex<Backend>>, path: str) -> bool needs { std.sys.Fs } {
+    match authorized_cp(state, path.clone()) {
+        .Err(_) => false,
+        .Ok(cp) => {
+            let ex = std.sys.Fs.exists(cp) catch { _ => false }
+            ex
+        }
+    }
+}
+
+pub fn authorize_safe_dest(state: std.sync.Shared<std.sync.Mutex<Backend>>, dest: str) -> Result<str, ApiError> needs { std.sys.Fs } {
+    let parent = parent_of(dest.clone())
+    let cparent = match authorized_cp(state, parent.clone()) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    let target = std.path.join(cparent.clone(), base_name(dest.clone()))
+    let info_res: Result<std.sys.Stat, ApiError> = {
+        let s2 = std.sys.Fs.stat(target.clone()) catch { _ => return authorize_insert(state, target.clone()) }
+        .Ok(s2)
+    }
+    match info_res {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                let resolved = std.sys.Fs.resolve(target.clone()) catch { _ => return err_result(ApiError.new("unauthorized", "Refusing to overwrite symlink pointing outside authorized folder")) }
+                if !is_within_base(cparent.clone(), resolved.clone()) {
+                    return err_result(ApiError.new("unauthorized", "Refusing to overwrite symlink pointing outside authorized folder"))
+                }
+            }
+            authorize_insert(state, target.clone())
+        }
+        .Err(_) => authorize_insert(state, target.clone()),
+    }
+}
+
+fn authorize_insert(state: std.sync.Shared<std.sync.Mutex<Backend>>, target: str) -> Result<str, ApiError> needs { std.sys.Fs } {
+    let cp = match canonical(target.clone()) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    std.sync.Shared.with_mutex(state, { mut b =>
+        b.files.insert(cp.clone())
+    })
+    .Ok(cp)
+}
+
+
+pub fn try_rename(from: str, to: str) -> Result<(), ApiError> needs { std.sys.Fs } {
+    let _r = std.sys.Fs.rename(from, to) catch { e => return err_result(ApiError.io(io_message(e))) }
+    .Ok(())
+}
+
+
+pub fn try_remove_tree(path: str) -> Result<(), ApiError> needs { std.sys.Fs } {
+    let _r = std.sys.Fs.remove_tree(path) catch { e => return err_result(ApiError.io(io_message(e))) }
+    .Ok(())
+}
+
+// Clone-free authorization: canonicalize (FS work) outside the lock, then check
+// membership under the mutex without copying the session.
+pub fn authorized_cp(state: std.sync.Shared<std.sync.Mutex<Backend>>, path: str) -> Result<str, ApiError> needs { std.sys.Fs } {
+    let cp = canonical(path.clone())
+    match cp {
+        .Err(e) => .Err(e),
+        .Ok(c) => {
+            let ok = std.sync.Shared.with_mutex(state, { b => is_authorized_cp(b, c.clone()) })
+            if ok { .Ok(c) } else { err_result(ApiError.new("unauthorized", "Choose this file or folder in the file dialog first")) }
+        }
+    }
+}
+
+pub fn schedule_persist(state: std.sync.Shared<std.sync.Mutex<Backend>>) {
+    std.sync.Shared.with_mutex(state, { mut b =>
+        b.persistDirty = true
+    })
+}
+
+pub fn flush_persist(state: std.sync.Shared<std.sync.Mutex<Backend>>) needs { std.sys.Fs, std.sys.Clock } {
+    let ticket = std.sync.Shared.with_mutex(state, { mut b =>
+        b.persistDirty = true
+        b.persistFlushReq = b.persistFlushReq + 1
+        b.persistFlushReq
+    })
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    loop {
+        let done = std.sync.Shared.with_mutex(state, { b => b.persistFlushDone })
+        if done >= ticket { break }
+        if std.sys.Clock.now() > deadline { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+    }
+}
+
+pub fn persist_actor(move state: std.sync.Shared<std.sync.Mutex<Backend>>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let dirty_since: u64 = 0
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        let now = std.sys.Clock.now()
+        let req = std.sync.Shared.with_mutex(state, { b => b.persistFlushReq })
+        let done = std.sync.Shared.with_mutex(state, { b => b.persistFlushDone })
+        if req > done {
+            let snap = std.sync.Shared.with_mutex(state, { mut b =>
+                b.persistDirty = false
+                if b.blocked { b.clone() } else { b.clone() }
+            })
+            match persist_backend(snap) {
+                .Ok(_) => {
+                    std.sync.Shared.with_mutex(state, { mut b =>
+                        b.persistFlushDone = req
+                    })
+                }
+                .Err(_) => {
+                    std.sync.Shared.with_mutex(state, { mut b =>
+                        b.persistDirty = true
+                    })
+                }
+            }
+            dirty_since = 0
+            continue
+        }
+        let dirty = std.sync.Shared.with_mutex(state, { b => b.persistDirty })
+        if dirty {
+            if dirty_since == 0 {
+                dirty_since = now
+            } else if now >= dirty_since && now - dirty_since >= 1_000_000_000 {
+                let snap = std.sync.Shared.with_mutex(state, { mut b =>
+                    b.persistDirty = false
+                    b.clone()
+                })
+                match persist_backend(snap) {
+                    .Ok(_) => {}
+                    .Err(_) => {
+                        std.sync.Shared.with_mutex(state, { mut b =>
+                            b.persistDirty = true
+                        })
+                    }
+                }
+                dirty_since = 0
+            }
+        } else {
+            dirty_since = 0
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+    }
+    // Final flush on shutdown.
+    let snap = std.sync.Shared.with_mutex(state, { b => b.clone() })
+    let _res = persist_backend(snap)
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn is_authorized_cp_now(state: std.sync.Shared<std.sync.Mutex<Backend>>, cp: str) -> bool {
+    std.sync.Shared.with_mutex(state, { b => is_authorized_cp(b, cp.clone()) })
+}
+
+pub fn doc_path_by_id(state: std.sync.Shared<std.sync.Mutex<Backend>>, id: str) -> Option<str> {
+    std.sync.Shared.with_mutex(state, { b =>
+        for d in b.session.documents.clone() {
+            if d.id == id { return d.path.clone() }
+        }
+        .None
+    })
+}
+
+pub fn any_doc_at_cp(state: std.sync.Shared<std.sync.Mutex<Backend>>, cp: str) -> bool {
+    std.sync.Shared.with_mutex(state, { b =>
+        for d in b.session.documents.clone() {
+            match d.path.clone() {
+                .Some(p) => if p == cp { return true },
+                .None => {}
+            }
+        }
+        false
+    })
+}
+
+pub fn all_windows(state: std.sync.Shared<std.sync.Mutex<Backend>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(state, { b =>
+        let seen: Set<str> = Set.new()
+        let out: Vec<str> = []
+        if !seen.contains("main") {
+            seen.insert("main")
+            out.push("main")
+        }
+        for k in b.session.activeByWindow.keys_view() {
+            if !seen.contains(k.clone()) {
+                seen.insert(k.clone())
+                out.push(k.clone())
+            }
+        }
+        for d in b.session.documents.clone() {
+            if !seen.contains(d.owner.clone()) {
+                seen.insert(d.owner.clone())
+                out.push(d.owner.clone())
+            }
+        }
+        for (_, w) in b.watchRoots.clone() {
+            if !seen.contains(w.clone()) {
+                seen.insert(w.clone())
+                out.push(w.clone())
+            }
+        }
+        out
+    })
+}

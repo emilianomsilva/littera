@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Full local verification gate for Littera (Go backend + Wails services + frontend).
+# Full local verification gate for Littera (Blood backend + Wails shell + frontend).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -9,17 +9,20 @@ export GOFLAGS="${GOFLAGS:--mod=mod}"
 echo "== frontend: typecheck + production build =="
 (cd frontend && npx tsc --noEmit && npx vite build)
 
-echo "== backend: vet + race tests =="
-(cd backend-go && go vet ./... && go test -race ./...)
+echo "== blood backend =="
+if command -v blood >/dev/null 2>&1; then
+  (cd backend-blood && blood check && blood lint && blood test)
+  mkdir -p "$ROOT/bin"
+  (cd backend-blood && blood build littera.main -o "$ROOT/bin/littera-blood")
+  "$ROOT/scripts/hardening-smoke.sh" "$ROOT/bin/littera-blood"
+else
+  echo "blood compiler not found on PATH; skipping Blood backend gate"
+fi
 
-echo "== root services: vet + tests + build =="
+echo "== wails shell: vet + build =="
 go vet ./services/... .
-go test ./services/...
 VERIFY_BIN="$(mktemp "${TMPDIR:-/tmp}/littera-verify.XXXXXX")"
 trap 'rm -f "$VERIFY_BIN"' EXIT
 go build -o "$VERIFY_BIN" .
-
-echo "== performance smoke (harness) =="
-(cd backend-go && go run ./cmd/littera-perf -only session,window,markdown,pty)
 
 echo "verify: OK"

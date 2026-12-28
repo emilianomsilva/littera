@@ -1,0 +1,1353 @@
+namespace littera
+
+pub struct ProcOut {
+    pub code: i64,
+    pub stdout: str,
+    pub stderr: str,
+    pub timed_out: bool,
+}
+
+pub fn exit_code_of(out: std.sys.Output) -> i64 {
+    match out.status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128 + number.to_i64(),
+        .Unknown => -1,
+    }
+}
+
+pub fn run_capture(cmd: std.sys.Command) -> ProcOut needs { std.sys.Process } {
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => output,
+        std.sys.IoError { path, kind: _ } => return ProcOut { code: 1, stdout: "", stderr: path.clone(), timed_out: false },
+    }
+    ProcOut { code: exit_code_of(out.clone()), stdout: out.stdout.clone(), stderr: out.stderr.clone(), timed_out: out.timed_out }
+}
+
+pub fn make_cmd(program: str, args: Vec<str>, cwd: str, timeout_ns: u64) -> std.sys.Command {
+    let cmd = std.sys.command(program.clone())
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = timeout_ns
+    cmd
+}
+
+pub fn try_read_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read(path) catch { _ => return .None }
+    .Some(b)
+}
+
+pub fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) catch { _ => return false }
+    if info.kind != .File { return false }
+    info.mode == 0 || (info.mode & 73) != 0
+}
+
+pub fn lookup_bin(name: str) -> Option<str> needs { std.sys.Fs, LocalEnv } {
+    if name.contains("/") {
+        if is_executable_file(name.clone()) { return .Some(name.clone()) }
+        return .None
+    }
+    let path_env = LocalEnv.var("PATH") ?? ""
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let cand = std.path.join(dir.clone(), name.clone())
+        if is_executable_file(cand.clone()) { return .Some(cand) }
+    }
+    .None
+}
+
+pub fn home_dir() -> str needs { LocalEnv } {
+    LocalEnv.var("HOME") ?? ""
+}
+
+pub fn tools_dir() -> str needs { LocalEnv } {
+    let home = home_dir()
+    if home.is_empty() { ".littera/tools" } else { "$home/.littera/tools" }
+}
+
+pub fn temp_dir() -> str needs { LocalEnv } {
+    let t = LocalEnv.var("TMPDIR") ?? ""
+    if t.is_empty() { "/tmp" } else { t }
+}
+
+pub fn first_line_trim(s: str) -> str {
+    let nl = (s.find("\n") catch { _ => s.len() })
+    slice_str(s.clone(), 0, nl).trim().clone()
+}
+
+pub fn run_version(bin: str) -> Option<str> needs { std.sys.Process } {
+    let out = run_capture(make_cmd(bin.clone(), ["--version"], "", 10_000_000_000))
+    if out.code != 0 { return .None }
+    let line = first_line_trim(out.stdout.clone())
+    if line.is_empty() { .None } else { .Some(line) }
+}
+
+pub fn typst_locate() -> Option<str> needs { std.sys.Fs, LocalEnv, std.sys.Process } {
+    match lookup_bin("typst") {
+        .Some(p) => return .Some(p),
+        .None => {}
+    }
+    let cached = std.path.join(tools_dir(), "typst")
+    let exists = std.sys.Fs.exists(cached.clone()) catch { _ => false }
+    if exists {
+        match run_version(cached.clone()) {
+            .Some(_) => return .Some(cached),
+            .None => {}
+        }
+    }
+    .None
+}
+
+pub fn pandoc_locate() -> Option<str> needs { std.sys.Fs, LocalEnv } {
+    lookup_bin("pandoc")
+}
+
+pub fn parse_diags(text: str) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    let cur: Option<Diagnostic> = .None
+    for line0 in text.split("\n") {
+        let line = line0.clone()
+        let trimmed = line.trim().clone()
+        if trimmed.starts_with("error:") || trimmed.starts_with("warning:") {
+            match cur.clone() {
+                .Some(c) => out.push(c),
+                .None => {}
+            }
+            let sev: str = if trimmed.starts_with("error:") { "error" } else { "warning" }
+            let colon_at: u64 = (trimmed.find(":") catch { _ => 0 })
+            let msg = slice_str(trimmed.clone(), colon_at + 1, trimmed.len()).trim().clone()
+            cur = .Some(Diagnostic { line: 0, column: 0, message: msg, severity: sev })
+            continue
+        }
+        match cur.clone() {
+            .Some(c) => {
+                let mark = (line.find("┌") catch { _ => line.len() + 1 })
+                if mark <= line.len() {
+                    let loc = slice_str(line.clone(), mark + 3, line.len()).trim().clone()
+                    loop {
+                        if loc.starts_with("─") {
+                            loc = slice_str(loc.clone(), 3, loc.len()).trim().clone()
+                            continue
+                        }
+                        break
+                    }
+                    let parts = loc.split(":")
+                    if parts.len() >= 2 {
+                        let lp = parts.get_cloned(parts.len() - 2) ?? ""
+                        let cp = parts.get_cloned(parts.len() - 1) ?? ""
+                        let lv = match_lp(lp)
+                        let cv = match_lp(cp)
+                        match (lv, cv) {
+                            (.Some(l), .Some(cc)) => {
+                                cur = .Some(Diagnostic { line: l, column: cc, message: c.message.clone(), severity: c.severity.clone() })
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    match cur {
+        .Some(c) => out.push(c),
+        .None => {}
+    }
+    out
+}
+
+fn match_lp(s: str) -> Option<i64> {
+    let t = s.trim().clone()
+    let n = std.num.parse_u64(t) catch { _ => return .None }
+    if n > std.i64.MAX.to_u64() { return .None }
+    .Some(n.to_i64())
+}
+
+pub struct TypstRun {
+    pub pdf: Vec<u8>,
+    pub svgs: Vec<str>,
+    pub pngs: Vec<Vec<u8>>,
+    pub diags: Vec<Diagnostic>,
+}
+
+pub fn page_number_of(path: str) -> i64 {
+    let stem = slice_str(base_name(path.clone()), 0, base_name(path.clone()).len() - extension_of(path.clone()).len())
+    let dash = (stem.find_from("-", 0) catch { _ => stem.len() + 1 })
+    if dash > stem.len() { return -1 }
+    let tail = slice_str(stem.clone(), dash + 1, stem.len())
+    let n = std.num.parse_u64(tail) catch { _ => return -1 }
+    if n > std.i64.MAX.to_u64() { return -1 }
+    n.to_i64()
+}
+
+pub fn typst_gen_next(state: std.sync.Shared<std.sync.Mutex<Backend>>, window: str) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut b =>
+        let prev = match b.typstGen.get_cloned(window.clone()) {
+            .Some(v) => v,
+            .None => 0,
+        }
+        let next = prev + 1
+        b.typstGen.insert(window.clone(), next)
+        next
+    })
+}
+
+pub fn typst_is_cancelled(state: std.sync.Shared<std.sync.Mutex<Backend>>, window: str, gen: u64) -> bool {
+    let cur = std.sync.Shared.with_mutex(state, { b =>
+        match b.typstGen.get_cloned(window.clone()) {
+            .Some(v) => v,
+            .None => 0,
+        }
+    })
+    cur != gen
+}
+
+pub struct ChildOutcome {
+    pub code: i64,
+    pub stdout: str,
+    pub stderr: str,
+    pub timed_out: bool,
+    pub cancelled: bool,
+}
+
+pub fn exit_code_of_status(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128 + number.to_i64(),
+        .Unknown => -1,
+    }
+}
+
+pub fn close_child_quiet(move child: std.sys.IoChild) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _out = child.close()?
+}
+
+pub fn run_child_poll(move child: std.sys.IoChild, timeout_ns: u64, state: std.sync.Shared<std.sync.Mutex<Backend>>, window: str, gen: u64) -> ChildOutcome needs { std.sys.Process, std.sys.Clock } {
+    let outbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let errbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let started = std.sys.Clock.now()
+    let exit_opt: Option<std.sys.Exit> = .None
+    let cancelled_flag: bool = false
+    let timed_out_flag: bool = false
+    loop {
+        if typst_is_cancelled(state, window.clone(), gen) {
+            cancelled_flag = true
+            break
+        }
+        let n1 = child.read_stdout_within(mut outbuf, 3_000_000) catch { _ => 0 }
+        let n2 = child.read_stderr_within(mut errbuf, 3_000_000) catch { _ => 0 }
+        match child.try_wait() catch { _ => .None } {
+            .Some(e) => {
+                exit_opt = .Some(e)
+                break
+            }
+            .None => {}
+        }
+        let now_tick = std.sys.Clock.now()
+        if now_tick < started || now_tick - started >= timeout_ns {
+            timed_out_flag = true
+            break
+        }
+        if n1 == 0 && n2 == 0 {
+            std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+        }
+    }
+    let code: i64 = if cancelled_flag || timed_out_flag {
+        child.abort()
+        if cancelled_flag { 130 } else { 124 }
+    } else {
+        match exit_opt {
+            .Some(e) => {
+                close_child_quiet(move child) catch { _ => () }
+                exit_code_of_status(e)
+            }
+            .None => {
+                child.abort()
+                1
+            }
+        }
+    }
+    ChildOutcome {
+        code,
+        stdout: outbuf.to_str() catch { _ => "" },
+        stderr: errbuf.to_str() catch { _ => "" },
+        timed_out: timed_out_flag,
+        cancelled: cancelled_flag,
+    }
+}
+
+pub fn compile_file(bin: str, input_path: str, output_dir: str, stamp: str, format_in: str, ppi_in: i64, root_dir: str, timeout_ns: u64, state: std.sync.Shared<std.sync.Mutex<Backend>>, window: str, cancel_gen: Option<u64>) -> TypstRun needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let format: str = if format_in == "svg" { "svg" } else if format_in == "png" { "png" } else { "pdf" }
+    let pattern = ""
+    if format == "pdf" {
+        pattern = std.path.join(output_dir.clone(), ".littera-output-$stamp.pdf")
+    } else {
+        pattern = std.path.join(output_dir.clone(), ".littera-output-$stamp-{0p}.$format")
+    }
+    let args: Vec<str> = ["compile", "--format", format.clone()]
+    if format == "png" {
+        let ppi: i64 = if ppi_in <= 0 { 144 } else { ppi_in }
+        args.push("--ppi")
+        args.push("$ppi")
+    }
+    if !root_dir.is_empty() {
+        args.push("--root")
+        args.push(root_dir.clone())
+    }
+    args.push(input_path.clone())
+    args.push(pattern.clone())
+    let out = match cancel_gen {
+        .None => run_capture(make_cmd(bin.clone(), args.clone(), "", timeout_ns)),
+        .Some(gen) => {
+            let spawned = std.sys.spawn_io(make_cmd(bin.clone(), args.clone(), "", timeout_ns), std.sys.SpawnOptions.piped()) catch { _ => {
+                return TypstRun { pdf: [], svgs: [], pngs: [], diags: [Diagnostic { line: 0, column: 0, message: "failed to spawn typst", severity: "error" }] }
+            } }
+            let r = run_child_poll(move spawned, timeout_ns, state, window.clone(), gen)
+            ProcOut { code: r.code, stdout: r.stdout, stderr: r.stderr, timed_out: r.timed_out }
+        }
+    }
+    let combined = "${out.stderr}${out.stdout}"
+    let diags = parse_diags(combined.clone())
+    if out.code != 0 && diags.is_empty() {
+        let msg = combined.trim().clone()
+        if msg.is_empty() { msg = "typst exited with code ${out.code}" }
+        if out.timed_out { msg = "typst timed out" }
+        diags.push(Diagnostic { line: 0, column: 0, message: msg, severity: "error" })
+    }
+    let run = TypstRun { pdf: [], svgs: [], pngs: [], diags }
+    let entries = std.sys.Fs.list(output_dir.clone()) catch { _ => return run }
+    let names: Vec<str> = []
+    for ent in entries {
+        let nm = ent.name.clone()
+        if nm.starts_with(".littera-output-$stamp") {
+            names.push(std.path.join(output_dir.clone(), nm.clone()))
+        }
+    }
+    names.sort_by({ a, b =>
+        let pa = page_number_of(a.clone())
+        let pb = page_number_of(b.clone())
+        if pa >= 0 && pb >= 0 && pa != pb {
+            if pa < pb { .Less } else { .Greater }
+        } else {
+            str_cmp(a.clone(), b.clone())
+        }
+    })
+    let pdf: Vec<u8> = []
+    let svgs: Vec<str> = []
+    let pngs: Vec<Vec<u8>> = []
+    if format == "pdf" {
+        let bytes = std.sys.Fs.read(pattern.clone()) catch { _ => Vec.new() }
+        pdf = bytes
+    } else {
+        for p in names.clone() {
+            if format == "svg" {
+                match try_read_text(p.clone()) {
+                    .Some(t) => svgs.push(t),
+                    .None => {}
+                }
+            } else {
+                match try_read_bytes(p.clone()) {
+                    .Some(b) => pngs.push(b),
+                    .None => {}
+                }
+            }
+        }
+    }
+    for p in names.clone() {
+        std.sys.Fs.remove_tree(p.clone()) catch { _ => () }
+    }
+    if format == "pdf" {
+        std.sys.Fs.remove_tree(pattern.clone()) catch { _ => () }
+    }
+    TypstRun { pdf, svgs, pngs, diags: run.diags }
+}
+
+pub fn workdir_of(path: str) -> str needs { std.sys.Fs, LocalEnv } {
+    if !path.trim().is_empty() {
+        let d = parent_of(path.clone())
+        if !d.is_empty() {
+            let info = try_stat(d.clone())
+            match info {
+                .Some(st) => {
+                    if st.kind == .Dir { return d }
+                }
+                .None => {}
+            }
+        }
+    }
+    temp_dir()
+}
+
+pub fn typst_error_missing() -> ApiError {
+    ApiError.io("Typst not found on this computer. Install it (https://typst.app) or download it through the toolchain manager; the app only calls the host binary.")
+}
+
+pub fn compile_typst_simple(state: std.sync.Shared<std.sync.Mutex<Backend>>, content: str, format: str, doc_path: str, ppi: i64, stamp: str, window: str, cancel_gen: Option<u64>) -> Result<TypstRun, ApiError> needs { std.sys.Fs, LocalEnv, std.sys.Process, std.sys.Clock } {
+    let bin = match typst_locate() {
+        .Some(b) => b,
+        .None => return .Err(typst_error_missing()),
+    }
+    let dir = workdir_of(doc_path.clone())
+    let scratch = std.path.join(dir.clone(), ".littera-tmp-$stamp.typ")
+    let wr = atomic_write_text(scratch.clone(), content.clone())
+    match wr {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {}
+    }
+    let run = compile_file(bin.clone(), scratch.clone(), dir.clone(), stamp.clone(), format.clone(), ppi, "", 15_000_000_000, state, window.clone(), cancel_gen)
+    std.sys.Fs.remove_tree(scratch.clone()) catch { _ => () }
+    .Ok(run)
+}
+
+pub struct TypstTarget {
+    pub docPath: str,
+    pub root: str,
+    pub mainPath: str,
+    pub overlays: Map<str, str>,
+}
+
+pub fn resolve_typst_target(state: std.sync.Shared<std.sync.Mutex<Backend>>, path: str, content: str) -> Result<TypstTarget, ApiError> needs { std.sys.Fs } {
+    let doc_path = ""
+    if !path.is_empty() {
+        match authorized_cp(state, path.clone()) {
+            .Ok(c) => doc_path = c,
+            .Err(e) => return .Err(e),
+        }
+    }
+    let overlays: Map<str, str> = std.sync.Shared.with_mutex(state, { b =>
+        let m: Map<str, str> = Map.new()
+        for d in b.session.documents.clone() {
+            match d.path.clone() {
+                .Some(p) => {
+                    if d.text != d.savedText && d.text.len() <= MAX_WRITE_BYTES {
+                        m.insert(p.clone(), d.text.clone())
+                    }
+                }
+                .None => {}
+            }
+        }
+        m
+    })
+    let root = ""
+    let main_path = ""
+    if !doc_path.is_empty() {
+        overlays.insert(doc_path.clone(), content.clone())
+        let (proot, desc) = project_locate(doc_path.clone())
+        match desc.clone() {
+            .Some(d) => {
+                let has_main: bool = match d.main.clone() { .Some(m) => !m.is_empty(), .None => false }
+                if !proot.is_empty() && has_main {
+                    if is_authorized_cp_now(state, proot.clone()) {
+                        match project_main_file(proot.clone(), desc.clone()) {
+                            .Ok(mp) => {
+                                match mp {
+                                    .Some(m) => {
+                                        root = proot.clone()
+                                        main_path = m
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .Err(e) => return err_result(ApiError.new("invalid_path", "Project main file: ${e.message}")),
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    if !root.is_empty() {
+        let filtered: Map<str, str> = Map.new()
+        for k in overlays.keys_view() {
+            if is_within_base(root.clone(), k.clone()) {
+                match overlays.get_cloned(k.clone()) {
+                    .Some(v) => filtered.insert(k.clone(), v),
+                    .None => {}
+                }
+            }
+        }
+        return .Ok(TypstTarget { docPath: doc_path.clone(), root: root.clone(), mainPath: main_path.clone(), overlays: filtered })
+    }
+    .Ok(TypstTarget { docPath: doc_path.clone(), root: root.clone(), mainPath: main_path.clone(), overlays })
+}
+
+pub fn copy_tree_counted(src: str, dst: str, shadow: str, mut budget: (u64, u64)) -> Result<(), ApiError> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(src.clone()) catch { _ => return .Ok(()) }
+    for ent in entries {
+        let name = ent.name.clone()
+        if ent.kind == .Symlink { continue }
+        let spath = std.path.join(src.clone(), name.clone())
+        let dpath = std.path.join(dst.clone(), name.clone())
+        if spath == shadow { continue }
+        if ent.kind == .Dir {
+            if name == ".git" || name == "node_modules" || name == "target" || name == "dist" || name.starts_with(".littera-") {
+                continue
+            }
+            let _r = std.sys.Fs.create_dir_mode(dpath.clone(), 493) catch { _ => () }
+            let cr = copy_tree_counted(spath.clone(), dpath.clone(), shadow.clone(), mut budget)
+            match cr {
+                .Err(e) => return .Err(e),
+                .Ok(_) => {}
+            }
+            continue
+        }
+        let info = match try_stat(spath.clone()) {
+            .Some(s) => s,
+            .None => continue,
+        }
+        budget.0 = budget.0 + 1
+        budget.1 = budget.1 + info.len
+        if budget.0 > 5000 {
+            return err_result(ApiError.io("project has more than 5000 files; cannot compile project overlay"))
+        }
+        if budget.1 > 100 * 1024 * 1024 {
+            return err_result(ApiError.io("project exceeds 100 MB; cannot compile project overlay"))
+        }
+        let cr2 = copy_entry(spath.clone(), dpath.clone())
+        match cr2 {
+            .Err(e) => return .Err(e),
+            .Ok(_) => {}
+        }
+    }
+    .Ok(())
+}
+
+pub fn compile_typst_project(state: std.sync.Shared<std.sync.Mutex<Backend>>, target: TypstTarget, format: str, ppi: i64, stamp: str, window: str, cancel_gen: Option<u64>) -> Result<TypstRun, ApiError> needs { std.sys.Fs, LocalEnv, std.sys.Process, std.sys.Clock } {
+    let bin = match typst_locate() {
+        .Some(b) => b,
+        .None => return .Err(typst_error_missing()),
+    }
+    let canon_root = match canonical(target.root.clone()) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let main_abs = if target.mainPath.starts_with("/") {
+        match canonical(target.mainPath.clone()) {
+            .Ok(c) => c,
+            .Err(_) => std.path.normalize(target.mainPath.clone()),
+        }
+    } else {
+        match canonical(std.path.join(canon_root.clone(), target.mainPath.clone())) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(ApiError.new("invalid_path", "project main file not found: ${target.mainPath}")),
+        }
+    }
+    if !is_within_base(canon_root.clone(), main_abs.clone()) {
+        return err_result(ApiError.new("invalid_path", "project main path escapes project root: ${target.mainPath}"))
+    }
+    let main_rel = std.path.relative(canon_root.clone(), main_abs.clone())
+    // Resolve overlays to relative paths first.
+    let rel_overlays: Map<str, str> = Map.new()
+    for k in target.overlays.keys_view() {
+        let resolved = match canonical(k.clone()) {
+            .Ok(c) => c,
+            .Err(_) => match canonical_missing(k.clone()) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(e),
+            },
+        }
+        if resolved == canon_root || !is_within_base(canon_root.clone(), resolved.clone()) {
+            return err_result(ApiError.new("invalid_path", "overlay path escapes project root: $k"))
+        }
+        let rel = std.path.relative(canon_root.clone(), resolved.clone())
+        if rel_overlays.contains(rel.clone()) {
+            return err_result(ApiError.new("invalid_path", "duplicate overlay path: $k"))
+        }
+        match target.overlays.get_cloned(k.clone()) {
+            .Some(v) => rel_overlays.insert(rel, v),
+            .None => {}
+        }
+    }
+    let shadow = std.path.join(canon_root.clone(), ".littera-tmp-overlay-$stamp")
+    let _suffix: u64 = 0
+    loop (suffix: u64 = 0) {
+        let ex = std.sys.Fs.exists(shadow.clone()) catch { _ => false }
+        if !ex { break }
+        shadow = std.path.join(canon_root.clone(), ".littera-tmp-overlay-$stamp-${suffix + 1}")
+        continue(suffix + 1)
+    }
+    let _mk = std.sys.Fs.create_dir_mode(shadow.clone(), 493) catch { e => return err_result(ApiError.io(io_message(e))) }
+    let budget: (u64, u64) = (0, 0)
+    let copied = copy_tree_counted(canon_root.clone(), shadow.clone(), shadow.clone(), mut budget)
+    match copied {
+        .Err(e) => {
+            std.sys.Fs.remove_tree(shadow.clone()) catch { _ => () }
+            return .Err(e)
+        }
+        .Ok(_) => {}
+    }
+    for rel in rel_overlays.keys_view() {
+        let dst = std.path.join(shadow.clone(), rel.clone())
+        let parent = parent_of(dst.clone())
+        let _md = std.sys.Fs.make_dir_all(parent.clone()) catch { _ => () }
+        let _rm = std.sys.Fs.remove_tree(dst.clone()) catch { _ => () }
+        match rel_overlays.get_cloned(rel.clone()) {
+            .Some(content) => {
+                let wr = atomic_write_text(dst.clone(), content.clone())
+                match wr {
+                    .Err(e) => {
+                        std.sys.Fs.remove_tree(shadow.clone()) catch { _ => () }
+                        return .Err(e)
+                    }
+                    .Ok(_) => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    let shadow_main = std.path.join(shadow.clone(), main_rel.clone())
+    let main_info = try_stat(shadow_main.clone())
+    match main_info {
+        .Some(st) => {
+            if st.kind == .Dir {
+                std.sys.Fs.remove_tree(shadow.clone()) catch { _ => () }
+                return err_result(ApiError.io("project main path is a directory: ${target.mainPath}"))
+            }
+        }
+        .None => {
+            std.sys.Fs.remove_tree(shadow.clone()) catch { _ => () }
+            return err_result(ApiError.io("project main file not found in shadow tree: ${target.mainPath}"))
+        }
+    }
+    let out_dir = std.path.join(shadow.clone(), ".littera-out")
+    let _md2 = std.sys.Fs.make_dir_all(out_dir.clone()) catch { _ => () }
+    let run = compile_file(bin.clone(), shadow_main.clone(), out_dir.clone(), stamp.clone(), format.clone(), ppi, shadow.clone(), 30_000_000_000, state, window.clone(), cancel_gen)
+    std.sys.Fs.remove_tree(shadow.clone()) catch { _ => () }
+    .Ok(run)
+}
+
+pub fn compile_typst_target(state: std.sync.Shared<std.sync.Mutex<Backend>>, target: TypstTarget, content: str, format: str, ppi: i64, stamp: str, window: str, cancel_gen: Option<u64>) -> Result<TypstRun, ApiError> needs { std.sys.Fs, LocalEnv, std.sys.Process, std.sys.Clock } {
+    if !target.root.is_empty() && !target.mainPath.is_empty() {
+        return compile_typst_project(state, target.clone(), format.clone(), ppi, stamp.clone(), window.clone(), cancel_gen)
+    }
+    compile_typst_simple(state, content.clone(), format.clone(), target.docPath.clone(), ppi, stamp.clone(), window.clone(), cancel_gen)
+}
+
+pub fn combined_svg(run: TypstRun) -> str {
+    let out = ""
+    let first: bool = true
+    for page in run.svgs.clone() {
+        if !first {
+            out.push("\n<div class=\"typst-page-gap\"></div>\n")
+        }
+        out.push(page.clone())
+        first = false
+    }
+    out
+}
+
+pub fn h_typst_svg(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, std.sys.Process, std.sys.Clock } {
+    let path = body_str(req, "path")
+    let content = body_str(req, "content")
+    let target = match resolve_typst_target(state, path.clone(), content.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return err_json(e.clone()),
+    }
+    let stamp = "${now_ns()}"
+    let win = window_of(req)
+    let gen = typst_gen_next(state, win.clone())
+    match compile_typst_target(state, target, content.clone(), "svg", 0, stamp.clone(), win.clone(), .Some(gen)) {
+        .Ok(run) => {
+            if typst_is_cancelled(state, win.clone(), gen) {
+                return err_json(ApiError.new("cancelled", "Typst compile cancelled"))
+            }
+            json_resp(TypstSvgResult { svg: combined_svg(run.clone()), diagnostics: run.diags.clone() })
+        }
+        .Err(e) => {
+            if typst_is_cancelled(state, win.clone(), gen) {
+                return err_json(ApiError.new("cancelled", "Typst compile cancelled"))
+            }
+            err_json(e.clone())
+        }
+    }
+}
+
+pub fn h_typst_pdf(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, std.sys.Process, std.sys.Clock } {
+    let path = body_str(req, "path")
+    let content = body_str(req, "content")
+    let target = match resolve_typst_target(state, path.clone(), content.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return err_json(e.clone()),
+    }
+    let stamp = "${now_ns()}"
+    match compile_typst_target(state, target, content.clone(), "pdf", 0, stamp.clone(), "", .None) {
+        .Ok(run) => {
+            if run.pdf.is_empty() {
+                let msg: str = match run.diags.get_cloned(0) {
+                    .Some(d) => d.message.clone(),
+                    .None => "Typst produced no PDF",
+                }
+                return err_json(ApiError { code: "internal", message: msg, status: 500 })
+            }
+            http.Response.bytes(200, run.pdf.clone()).with_content_type("application/pdf")
+        }
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_typst_status(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, std.sys.Process } {
+    match typst_locate() {
+        .Some(bin) => json_resp(ToolStatus { available: true, version: run_version(bin.clone()) }),
+        .None => json_resp(ToolStatus { available: false, version: .None }),
+    }
+}
+
+pub fn h_typst_export_pdf(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, std.sys.Process, std.sys.Clock } {
+    let dest = body_str(req, "dest")
+    if !has_suffix_fold(dest.clone(), ".pdf") {
+        return err_json(ApiError.new("invalid_path", "Destination must end in .pdf"))
+    }
+    let content = body_str(req, "content")
+    let target = match resolve_typst_target(state, body_str(req, "path"), content.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return err_json(e.clone()),
+    }
+    let dest_path = match authorize_safe_dest(state, dest.clone()) {
+        .Ok(c) => c,
+        .Err(e) => return err_json(e.clone()),
+    }
+    let stamp = "${now_ns()}"
+    match compile_typst_target(state, target.clone(), content.clone(), "pdf", 0, stamp.clone(), "", .None) {
+        .Ok(run) => {
+            if run.pdf.is_empty() {
+                let msg: str = match run.diags.get_cloned(0) {
+                    .Some(d) => d.message.clone(),
+                    .None => "Typst produced no PDF (see Diagnostics)",
+                }
+                return err_json(ApiError { code: "internal", message: msg, status: 500 })
+            }
+            if run.pdf.len() > MAX_WRITE_BYTES {
+                return err_json(ApiError.new("too_large", "Generated PDF exceeds the 100 MiB limit"))
+            }
+            std.sync.Shared.with_mutex(state, { mut b =>
+                mark_self_write(mut b, dest_path.clone(), now_ns())
+            })
+            match atomic_write_bytes(dest_path.clone(), run.pdf.clone()) {
+                .Ok(_) => json_resp(PathBody { path: dest_path.clone() }),
+                .Err(e) => err_json(e.clone()),
+            }
+        }
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_typst_export_pages(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, std.sys.Process, std.sys.Clock } {
+    let format_raw = std.text.lower(body_str(req, "format").trim().clone())
+    if format_raw != "svg" && format_raw != "png" {
+        return err_json(ApiError.new("invalid_query", "Unsupported page format (use svg or png)"))
+    }
+    let dest = body_str(req, "dest")
+    let ext = ".$format_raw"
+    if !has_suffix_fold(dest.clone(), ext.clone()) {
+        return err_json(ApiError.new("invalid_path", "Destination must end in $ext"))
+    }
+    let content = body_str(req, "content")
+    let target = match resolve_typst_target(state, body_str(req, "path"), content.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return err_json(e.clone()),
+    }
+    let dest_path = match authorize_safe_dest(state, dest.clone()) {
+        .Ok(c) => c,
+        .Err(e) => return err_json(e.clone()),
+    }
+    let ppi: i64 = body_i64(req, "ppi", 0)
+    if ppi <= 0 { ppi = 144 }
+    if ppi < 36 { ppi = 36 }
+    if ppi > 600 { ppi = 600 }
+    let stamp = "${now_ns()}"
+    match compile_typst_target(state, target.clone(), content.clone(), format_raw.clone(), ppi, stamp.clone(), "", .None) {
+        .Ok(run) => {
+            let pages: Vec<Vec<u8>> = []
+            if format_raw == "svg" {
+                for s in run.svgs.clone() {
+                    pages.push(std.bytes.of_str(s.clone()))
+                }
+            } else {
+                pages = run.pngs.clone()
+            }
+            if pages.is_empty() {
+                let msg: str = match run.diags.get_cloned(0) {
+                    .Some(d) => d.message.clone(),
+                    .None => "Typst produced no pages",
+                }
+                return err_json(ApiError { code: "internal", message: msg, status: 500 })
+            }
+            let base_end: u64 = if dest_path.len() > ext.len() { dest_path.len() - ext.len() } else { 0 }
+            let base = slice_str(dest_path.clone(), 0, base_end)
+            let out_paths: Vec<str> = []
+            let idx: u64 = 0
+            for page in pages.clone() {
+                let dst: str = if pages.len() > 1 { "$base-${pad2(idx + 1)}$ext" } else { dest_path.clone() }
+                let safe = match authorize_safe_dest(state, dst.clone()) {
+                    .Ok(c) => c,
+                    .Err(e) => return err_json(e.clone()),
+                }
+                if page.len() > MAX_WRITE_BYTES {
+                    return err_json(ApiError.new("too_large", "Generated page exceeds the 100 MiB limit"))
+                }
+                std.sync.Shared.with_mutex(state, { mut b =>
+                    mark_self_write(mut b, safe.clone(), now_ns())
+                })
+                match atomic_write_bytes(safe.clone(), page.clone()) {
+                    .Ok(_) => out_paths.push(safe.clone()),
+                    .Err(e) => return err_json(e.clone()),
+                }
+                idx = idx + 1
+            }
+            json_resp(PathsBody { paths: out_paths })
+        }
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn pad2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+pub fn pandoc_version_of(bin: str) -> Option<str> needs { std.sys.Process } {
+    let v = run_version(bin.clone())
+    match v {
+        .Some(line) => {
+            let t = line.clone()
+            if t.starts_with("pandoc") { t = slice_str(t.clone(), 6, t.len()).trim().clone() }
+            if t.len() > 32 { t = slice_str(t.clone(), 0, 32) }
+            if t.is_empty() { .Some(line) } else { .Some(t) }
+        }
+        .None => .None,
+    }
+}
+
+pub fn check_format(to: str, allowed: Vec<str>) -> bool {
+    for a in allowed {
+        if a == to { return true }
+    }
+    false
+}
+
+pub fn pandoc_convert_run(markdown: str, to: str, output_path: str, opts: ConvertOptions, advanced: bool, stamp: str) -> Result<(), ApiError> needs { std.sys.Fs, LocalEnv, std.sys.Process } {
+    let mut_allowed: Vec<str> = ["docx", "odt", "epub", "tex"]
+    if advanced { mut_allowed.push("pdf") }
+    if !check_format(to.clone(), mut_allowed.clone()) {
+        return err_result(ApiError.io("Unsupported pandoc format: $to"))
+    }
+    if markdown.len() > 10 * 1024 * 1024 {
+        return err_result(ApiError.io("Document exceeds 10 MB"))
+    }
+    let bin = match pandoc_locate() {
+        .Some(b) => b,
+        .None => return err_result(ApiError.io("Pandoc is not installed (https://pandoc.org/installing.html)")),
+    }
+    let tmp = std.path.join(temp_dir(), ".littera-pandoc-$stamp.md")
+    let wr = atomic_write_text(tmp.clone(), markdown.clone())
+    match wr {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {}
+    }
+    let args: Vec<str> = ["--from=markdown", "--to=$to", "--output", output_path.clone()]
+    if advanced && to == "pdf" {
+        let engine = ""
+        match opts.pdfEngine.clone() {
+            .Some(v) => engine = v.trim().clone(),
+            .None => {}
+        }
+        if engine.is_empty() { engine = "pdflatex" }
+        args.push("--pdf-engine=$engine")
+    }
+    if advanced {
+        match opts.template.clone() {
+            .Some(t) => {
+                if !t.trim().is_empty() { args.push("--template=$t") }
+            }
+            .None => {}
+        }
+        let has_bib: bool = false
+        match opts.bibliography.clone() {
+            .Some(list) => {
+                for b in list {
+                    if !b.trim().is_empty() {
+                        args.push("--bibliography=$b")
+                        has_bib = true
+                    }
+                }
+            }
+            .None => {}
+        }
+        if has_bib { args.push("--citeproc") }
+        match opts.csl.clone() {
+            .Some(t) => {
+                if !t.trim().is_empty() { args.push("--csl=$t") }
+            }
+            .None => {}
+        }
+        match opts.defaults.clone() {
+            .Some(t) => {
+                if !t.trim().is_empty() { args.push("--defaults=$t") }
+            }
+            .None => {}
+        }
+    }
+    args.push(tmp.clone())
+    let out = run_capture(make_cmd(bin.clone(), args.clone(), "", 120_000_000_000))
+    std.sys.Fs.remove_tree(tmp.clone()) catch { _ => () }
+    if out.code != 0 {
+        std.sys.Fs.remove_tree(output_path.clone()) catch { _ => () }
+        let detail = "${out.stderr}${out.stdout}"
+        return err_result(ApiError.io("Pandoc exited: $detail"))
+    }
+    .Ok(())
+}
+
+pub fn mime_for(p: str) -> str {
+    let l = std.text.lower(p.clone())
+    if l.ends_with(".png") { return "image/png" }
+    if l.ends_with(".jpg") || l.ends_with(".jpeg") { return "image/jpeg" }
+    if l.ends_with(".gif") { return "image/gif" }
+    if l.ends_with(".webp") { return "image/webp" }
+    if l.ends_with(".svg") { return "image/svg+xml" }
+    ""
+}
+
+pub struct MediaFile {
+    pub rel: str,
+    pub mime: str,
+    pub data: Vec<u8>,
+}
+
+pub fn collect_media(dir: str, media_root: str, mut out: Vec<MediaFile>) needs { std.sys.Fs } {
+    if out.len() >= 100 { return }
+    let entries = std.sys.Fs.list(dir.clone()) catch { _ => return }
+    for ent in entries {
+        if out.len() >= 100 { break }
+        if ent.kind == .Symlink { continue }
+        let full = std.path.join(dir.clone(), ent.name.clone())
+        if ent.kind == .Dir {
+            collect_media(full.clone(), media_root.clone(), mut out)
+            continue
+        }
+        let mime = mime_for(full.clone())
+        if mime.is_empty() { continue }
+        let bytes = match try_read_bytes(full.clone()) {
+            .Some(b) => b,
+            .None => continue,
+        }
+        if bytes.is_empty() || bytes.len() > 5 * 1024 * 1024 { continue }
+        let rel = std.path.relative(media_root.clone(), full.clone())
+        out.push(MediaFile { rel, mime, data: bytes })
+    }
+}
+
+pub fn inline_images(md: str, media_dir: str) -> (str, i64) needs { std.sys.Fs } {
+    let files: Vec<MediaFile> = []
+    collect_media(media_dir.clone(), media_dir.clone(), mut files)
+    let out = md.clone()
+    let n: i64 = 0
+    for fi in files.clone() {
+        let enc = std.enc.base64_str(fi.data.clone(), .Standard)
+        let data_url = "data:${fi.mime};base64,$enc"
+        let base = base_name(fi.rel.clone())
+        let cands: Vec<str> = ["media/${fi.rel}", fi.rel.clone(), base.clone()]
+        let replaced: i64 = 0
+        for cand in cands {
+            for tail in [")", ">", " ", "\""] {
+                let from = "]($cand$tail"
+                let to = "]($data_url$tail"
+                let (built, cnt) = replace_plain(out.clone(), from.clone(), to.clone())
+                if cnt > 0 {
+                    out = built
+                    replaced = replaced + cnt
+                }
+            }
+        }
+        if replaced > 0 { n = n + 1 }
+    }
+    (out, n)
+}
+
+pub fn pandoc_import(input_path: str, from: str, stamp: str) -> Result<ImportBody, ApiError> needs { std.sys.Fs, LocalEnv, std.sys.Process } {
+    if !check_format(from.clone(), ["docx", "odt", "epub", "html"]) {
+        return err_result(ApiError.io("Unsupported pandoc format: $from"))
+    }
+    let info = match try_stat(input_path.clone()) {
+        .Some(s) => s,
+        .None => return err_result(ApiError.io("stat failed: $input_path")),
+    }
+    if info.len > 10 * 1024 * 1024 {
+        return err_result(ApiError.io("File exceeds 10 MB"))
+    }
+    let bin = match pandoc_locate() {
+        .Some(b) => b,
+        .None => return err_result(ApiError.io("Pandoc is not installed (https://pandoc.org/installing.html)")),
+    }
+    let scratch = std.path.join(temp_dir(), ".littera-pandoc-media-$stamp")
+    let _mk = std.sys.Fs.create_dir_mode(scratch.clone(), 493) catch { _ => return err_result(ApiError.io("cannot create scratch dir")) }
+    let media_dir = std.path.join(scratch.clone(), "media")
+    let _mk2 = std.sys.Fs.make_dir_all(media_dir.clone()) catch { _ => () }
+    let args: Vec<str> = ["--from=$from", "--to=markdown", "--extract-media=media", input_path.clone()]
+    let out = run_capture(make_cmd(bin.clone(), args.clone(), scratch.clone(), 120_000_000_000))
+    if out.code != 0 {
+        std.sys.Fs.remove_tree(scratch.clone()) catch { _ => () }
+        let detail = out.stderr.trim().clone()
+        if detail.is_empty() { detail = "exit ${out.code}" }
+        return err_result(ApiError.io("Pandoc failed: $detail"))
+    }
+    let (inlined, count) = inline_images(out.stdout.clone(), media_dir.clone())
+    std.sys.Fs.remove_tree(scratch.clone()) catch { _ => () }
+    .Ok(ImportBody { markdown: inlined, imagesInlined: count })
+}
+
+pub fn opt_convert_options(req: http.Request) -> ConvertOptions {
+    let c = cursor_of(req)
+    let f = c.opt_field("options") catch { _ => return ConvertOptions { pdfEngine: .None, template: .None, csl: .None, bibliography: .None, defaults: .None } }
+    match f {
+        .None => ConvertOptions { pdfEngine: .None, template: .None, csl: .None, bibliography: .None, defaults: .None },
+        .Some(fc) => fc.decode<ConvertOptions>() catch { _ => ConvertOptions { pdfEngine: .None, template: .None, csl: .None, bibliography: .None, defaults: .None } },
+    }
+}
+
+pub fn resolve_opt_path(state: std.sync.Shared<std.sync.Mutex<Backend>>, p: str) -> Result<str, ApiError> needs { std.sys.Fs } {
+    if p.trim().is_empty() { return .Ok("") }
+    authorized_cp(state, p.clone())
+}
+
+pub fn h_pandoc_convert(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, std.sys.Process, std.sys.Clock } {
+    let dest_path = match authorize_safe_dest(state, body_str(req, "outputPath")) {
+        .Ok(c) => c,
+        .Err(e) => return err_json(e.clone()),
+    }
+    let stamp = "${now_ns()}"
+    let empty_opts = ConvertOptions { pdfEngine: .None, template: .None, csl: .None, bibliography: .None, defaults: .None }
+    match pandoc_convert_run(body_str(req, "markdown"), body_str(req, "to"), dest_path.clone(), empty_opts, false, stamp.clone()) {
+        .Ok(_) => ok_json(),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_pandoc_convert_adv(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, std.sys.Process, std.sys.Clock } {
+    let dest_path = match authorize_safe_dest(state, body_str(req, "outputPath")) {
+        .Ok(c) => c,
+        .Err(e) => return err_json(e.clone()),
+    }
+    let opts_in = opt_convert_options(req)
+    let opts = ConvertOptions { pdfEngine: opts_in.pdfEngine.clone(), template: .None, csl: .None, bibliography: .None, defaults: .None }
+    match opts_in.template.clone() {
+        .Some(t) => {
+            match resolve_opt_path(state, t.clone()) {
+                .Ok(r) => opts.template = .Some(r),
+                .Err(e) => return err_json(e.clone()),
+            }
+        }
+        .None => {}
+    }
+    match opts_in.csl.clone() {
+        .Some(t) => {
+            match resolve_opt_path(state, t.clone()) {
+                .Ok(r) => opts.csl = .Some(r),
+                .Err(e) => return err_json(e.clone()),
+            }
+        }
+        .None => {}
+    }
+    match opts_in.defaults.clone() {
+        .Some(t) => {
+            match resolve_opt_path(state, t.clone()) {
+                .Ok(r) => opts.defaults = .Some(r),
+                .Err(e) => return err_json(e.clone()),
+            }
+        }
+        .None => {}
+    }
+    match opts_in.bibliography.clone() {
+        .Some(list) => {
+            let resolved: Vec<str> = []
+            for b in list {
+                match resolve_opt_path(state, b.clone()) {
+                    .Ok(r) => resolved.push(r),
+                    .Err(e) => return err_json(e.clone()),
+                }
+            }
+            opts.bibliography = .Some(resolved)
+        }
+        .None => {}
+    }
+    let stamp = "${now_ns()}"
+    match pandoc_convert_run(body_str(req, "markdown"), body_str(req, "to"), dest_path.clone(), opts, true, stamp.clone()) {
+        .Ok(_) => ok_json(),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_pandoc_status(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, std.sys.Process } {
+    match pandoc_locate() {
+        .Some(bin) => json_resp(ToolStatus { available: true, version: pandoc_version_of(bin.clone()) }),
+        .None => json_resp(ToolStatus { available: false, version: .None }),
+    }
+}
+
+pub fn h_pandoc_engines(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv } {
+    let body = "{"
+    let first: bool = true
+    for e in ["pdflatex", "xelatex", "lualatex", "wkhtmltopdf", "weasyprint", "tectonic", "prince", "context"] {
+        let found: bool = match lookup_bin(e) {
+            .Some(_) => true,
+            .None => false,
+        }
+        if !first { body.push(",") }
+        body.push("\"$e\":$found")
+        first = false
+    }
+    body.push("}")
+    http.Response.text(200, body.clone()).with_content_type("application/json")
+}
+
+pub fn h_pandoc_import(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, std.sys.Process, std.sys.Clock } {
+    let cp = match authorized_cp(state, body_str(req, "inputPath")) {
+        .Ok(c) => c,
+        .Err(e) => return err_json(e.clone()),
+    }
+    let stamp = "${now_ns()}"
+    match pandoc_import(cp.clone(), body_str(req, "from"), stamp.clone()) {
+        .Ok(r) => json_resp(r),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn check_tool(name: str) -> ToolchainStatusBody needs { std.sys.Fs, LocalEnv, std.sys.Process } {
+    if name != "typst" && name != "pandoc" {
+        return ToolchainStatusBody { name: name.clone(), installed: false, version: .None, path: .None, source: "unknown" }
+    }
+    match lookup_bin(name.clone()) {
+        .Some(p) => {
+            let v = run_version(p.clone())
+            match v {
+                .Some(ver) => return ToolchainStatusBody { name: name.clone(), installed: true, version: .Some(ver), path: .Some(p.clone()), source: "system" },
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let cached = std.path.join(tools_dir(), name.clone())
+    let exists = std.sys.Fs.exists(cached.clone()) catch { _ => false }
+    if exists {
+        match run_version(cached.clone()) {
+            .Some(ver) => return ToolchainStatusBody { name: name.clone(), installed: true, version: .Some(ver), path: .Some(cached.clone()), source: "cached" },
+            .None => {}
+        }
+    }
+    ToolchainStatusBody { name: name.clone(), installed: false, version: .None, path: .None, source: "missing" }
+}
+
+pub fn tool_download_url(name: str) -> str {
+    if name == "typst" {
+        return "https://github.com/typst/typst/releases/download/v0.11.1/typst-x86_64-unknown-linux-musl.tar.xz"
+    }
+    "https://github.com/jgm/pandoc/releases/download/3.1.13/pandoc-3.1.13-linux-amd64.tar.gz"
+}
+
+pub fn find_binary_in(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir.clone()) catch { _ => return .None }
+    for ent in entries {
+        let full = std.path.join(dir.clone(), ent.name.clone())
+        if ent.kind == .Dir {
+            match find_binary_in(full.clone(), name.clone()) {
+                .Some(f) => return .Some(f),
+                .None => {}
+            }
+            continue
+        }
+        if ent.name == name || ent.name == "$name.exe" {
+            return .Some(full)
+        }
+    }
+    .None
+}
+
+pub fn toolchain_download(name: str, stamp: str) -> Result<ToolchainStatusBody, ApiError> needs { std.sys.Fs, LocalEnv, std.sys.Process } {
+    if name != "typst" && name != "pandoc" {
+        return err_result(ApiError.io("Unknown tool: $name"))
+    }
+    let cached = check_tool(name.clone())
+    if cached.installed && cached.source == "cached" {
+        return .Ok(cached)
+    }
+    let url = tool_download_url(name.clone())
+    let dir = tools_dir()
+    let _mk = std.sys.Fs.make_dir_all(dir.clone()) catch { _ => () }
+    let tmp_dir = std.path.join(temp_dir(), ".littera-dl-$stamp")
+    let _mk2 = std.sys.Fs.create_dir_mode(tmp_dir.clone(), 493) catch { _ => return err_result(ApiError.io("cannot create download dir")) }
+    let archive = std.path.join(tmp_dir.clone(), base_name(url.clone()))
+    let curl_out = run_capture(make_cmd("curl", ["-fsSL", "-o", archive.clone(), url.clone()], "", 300_000_000_000))
+    if curl_out.code != 0 {
+        std.sys.Fs.remove_tree(tmp_dir.clone()) catch { _ => () }
+        return err_result(ApiError.io("Cannot download automatically. Install $name manually from $url to $dir"))
+    }
+    let extract_dir = std.path.join(tmp_dir.clone(), "extract")
+    let _mk3 = std.sys.Fs.create_dir_mode(extract_dir.clone(), 493) catch { _ => () }
+    let tar_args: Vec<str> = []
+    if archive.ends_with(".tar.xz") {
+        tar_args = ["-xJf", archive.clone(), "-C", extract_dir.clone()]
+    } else if archive.ends_with(".zip") {
+        let out = run_capture(make_cmd("unzip", ["-o", archive.clone(), "-d", extract_dir.clone()], "", 120_000_000_000))
+        if out.code != 0 {
+            std.sys.Fs.remove_tree(tmp_dir.clone()) catch { _ => () }
+            return err_result(ApiError.io("failed to extract $name archive"))
+        }
+        tar_args = [".done"]
+    } else {
+        tar_args = ["-xzf", archive.clone(), "-C", extract_dir.clone()]
+    }
+    if tar_args.len() > 1 {
+        let out = run_capture(make_cmd("tar", tar_args.clone(), "", 120_000_000_000))
+        if out.code != 0 {
+            std.sys.Fs.remove_tree(tmp_dir.clone()) catch { _ => () }
+            return err_result(ApiError.io("failed to extract $name archive"))
+        }
+    }
+    let dest = std.path.join(dir.clone(), name.clone())
+    match find_binary_in(extract_dir.clone(), name.clone()) {
+        .Some(found) => {
+            let bytes = match try_read_bytes(found.clone()) {
+                .Some(b) => b,
+                .None => return err_result(ApiError.io("cannot read extracted binary")),
+            }
+            let wr = atomic_write_bytes(dest.clone(), bytes.clone())
+            match wr {
+                .Err(e) => {
+                    std.sys.Fs.remove_tree(tmp_dir.clone()) catch { _ => () }
+                    return .Err(e)
+                }
+                .Ok(_) => {}
+            }
+        }
+        .None => {
+            std.sys.Fs.remove_tree(tmp_dir.clone()) catch { _ => () }
+            return err_result(ApiError.io("binary $name not found in archive"))
+        }
+    }
+    std.sys.Fs.remove_tree(tmp_dir.clone()) catch { _ => () }
+    .Ok(check_tool(name.clone()))
+}
+
+pub fn h_tool_status(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, std.sys.Process } {
+    let q = query_param(req.query(), "name")
+    let name: str = if q.is_empty() { body_str(req, "name") } else { q }
+    json_resp(check_tool(name.clone()))
+}
+
+pub fn h_tool_download(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, std.sys.Process, std.sys.Clock } {
+    let name = body_str(req, "name")
+    match toolchain_download(name.clone(), "${now_ns()}") {
+        .Ok(st) => json_resp(st),
+        .Err(e) => err_json(e.clone()),
+    }
+}
+
+pub fn h_tool_ensure(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, std.sys.Process } {
+    let all: Vec<ToolchainStatusBody> = [check_tool("typst"), check_tool("pandoc")]
+    json_resp(all)
+}
+
+pub fn h_images_save(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let dir = body_str(req, "dir")
+    let name = body_str(req, "name")
+    if name.is_empty() || name.contains("/") || name.contains("\\") || name == "." || name == ".." {
+        return err_json(ApiError.new("invalid_path", "Invalid filename"))
+    }
+    let d = match authorized_cp(state, dir.clone()) {
+        .Ok(c) => c,
+        .Err(e) => return err_json(e.clone()),
+    }
+    let b64 = body_str(req, "data")
+    let raw_bytes: [u8] = b64.clone()
+    let data: Vec<u8> = []
+    if !b64.is_empty() {
+        data = std.enc.base64_decode_vec(raw_bytes, .Standard) catch { _ => std.enc.base64_decode_vec(raw_bytes, .Url) catch { _ => return err_json(ApiError.new("image", "invalid base64")) } }
+    }
+    if data.len() > 20 * 1024 * 1024 {
+        return err_json(ApiError.new("too_large", "Image exceeds 20 MB"))
+    }
+    let target = std.path.join(d.clone(), name.clone())
+    let fd = std.sys.Fs.open(target.clone(), .CreateNew) catch { _ => return err_json(ApiError.new("exists", "Already exists")) }
+    let _w = std.sys.Fs.write_all(fd, data.clone()) catch { _ => () }
+    let _c = std.sys.Fs.close(move fd) catch { _ => () }
+    json_resp(PathBody { path: target.clone() })
+}
+
+pub fn h_images_read(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let id = body_str(req, "id")
+    let source = body_str(req, "source")
+    let dp = match doc_path_by_id(state, id) {
+        .Some(p) => p,
+        .None => return err_json(ApiError.new("missing", "Document missing")),
+    }
+    let base_dir = match canonical(parent_of(dp.clone())) {
+        .Ok(c) => c,
+        .Err(e) => return err_json(e.clone()),
+    }
+    let cand: str = if source.starts_with("/") { source.clone() } else { std.path.join(base_dir.clone(), source.clone()) }
+    let clean = match canonical(cand.clone()) {
+        .Ok(c) => c,
+        .Err(e) => return err_json(e.clone()),
+    }
+    let allowed: bool = is_within_base(base_dir.clone(), clean.clone()) || is_authorized_cp_now(state, clean.clone())
+    if !allowed {
+        return err_json(ApiError.new("unauthorized", "Image outside the document folder"))
+    }
+    let mime = mime_for(clean.clone())
+    if mime.is_empty() {
+        return err_json(ApiError.new("unsupported", "Unsupported image"))
+    }
+    let info = match try_stat(clean.clone()) {
+        .Some(s) => s,
+        .None => return err_json(ApiError.new("missing", "stat failed")),
+    }
+    if info.len > 20 * 1024 * 1024 {
+        return err_json(ApiError.new("too_large", "Image exceeds 20 MB"))
+    }
+    let bytes = match try_read_bytes(clean.clone()) {
+        .Some(b) => b,
+        .None => return err_json(ApiError.io("read failed")),
+    }
+    json_resp(ImageReadBody { dataUrl: "data:$mime;base64,${std.enc.base64_str(bytes.clone(), .Standard)}" })
+}
+
+pub fn h_export_html(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let path = body_str(req, "path")
+    let cp: str = match authorized_cp(state, path.clone()) {
+        .Ok(c) => c,
+        .Err(_) => match authorize_safe_dest(state, path.clone()) {
+            .Ok(c) => c,
+            .Err(e) => return err_json(ApiError.new("unauthorized", e.message.clone())),
+        },
+    }
+    if any_doc_at_cp(state, cp.clone()) {
+        return err_json(ApiError.new("already_open", "Export destination is an open document"))
+    }
+    std.sync.Shared.with_mutex(state, { mut b =>
+        mark_self_write(mut b, cp.clone(), now_ns())
+    })
+    unit_resp(atomic_write_text(cp.clone(), body_str(req, "html")))
+}
+
+pub fn h_typst_lsp_status(state: std.sync.Shared<std.sync.Mutex<Backend>>, req: http.Request) -> http.Response needs { std.sys.Fs, LocalEnv, std.sys.Process } {
+    let bin_opt: Option<str> = match LocalEnv.var("LITTERA_TINYMIST_BIN") ?? "" {
+        "" => lookup_bin("tinymist"),
+        custom => lookup_bin(custom.clone()),
+    }
+    match bin_opt {
+        .Some(bin) => json_resp(ToolStatus { available: true, version: run_version(bin.clone()) }),
+        .None => {
+            let home = home_dir()
+            if home.is_empty() {
+                json_resp(ToolStatus { available: false, version: .None })
+            } else {
+                let cand = std.path.join(home.clone(), ".local/bin/tinymist")
+                let exists = std.sys.Fs.exists(cand.clone()) catch { _ => false }
+                if exists {
+                    json_resp(ToolStatus { available: true, version: run_version(cand.clone()) })
+                } else {
+                    json_resp(ToolStatus { available: false, version: .None })
+                }
+            }
+        }
+    }
+}
